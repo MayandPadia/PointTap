@@ -753,7 +753,7 @@ private fun buildM2Hint(
     frame.twoHandsDetected && frame.isPointing -> "Two hands detected — cursor follows your first hand."
     !frame.hasHand -> if (isCursorMode) "Point with your index finger to move the 32 dp cursor." else "Show one or both hands and your face to preview landmarks."
     !frame.isPointing -> "Extend index finger and curl middle, ring and little fingers."
-    !calibration.isCustomCalibrated && isCursorMode -> "Tap Calibrate to map your comfortable hand area to all 4 corners."
+    !calibration.isCustomCalibrated && isCursorMode -> "Tap Calibrate to map a small comfortable hand box to the full screen."
     isCursorMode -> "Move the cursor over the 5 rings to check corner reach and steadiness."
     else -> null
 }
