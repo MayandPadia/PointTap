@@ -15,19 +15,24 @@ import com.pointtap.core.model.HandLandmark
 import com.pointtap.core.model.Handedness
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Owns MediaPipe [HandLandmarker] in [RunningMode.LIVE_STREAM] with single-hand tracking.
- * Attempts GPU acceleration first and falls back cleanly to CPU if unsupported.
+ * Owns MediaPipe [HandLandmarker] in [RunningMode.LIVE_STREAM] tracking up to two hands
+ * simultaneously. Attempts GPU acceleration first and falls back cleanly to CPU.
  */
 internal class HandLandmarkerEngine(
     private val context: Context,
     private val onResult: (EngineResult) -> Unit,
     private val onError: (String) -> Unit,
 ) {
-    data class EngineResult(
+    data class RawHand(
         val landmarks: List<HandLandmark>,
         val handedness: Handedness,
+    )
+
+    data class EngineResult(
+        val hands: List<RawHand>,
         val frameWidth: Int,
         val frameHeight: Int,
         val timestampMs: Long,
@@ -44,6 +49,7 @@ internal class HandLandmarkerEngine(
     private val lock = Any()
     private val isClosed = AtomicBoolean(false)
     private val inFlight = AtomicBoolean(false)
+    private val inFlightRelease = AtomicReference<(() -> Unit)?>(null)
     private val lastTimestampMs = AtomicLong(0L)
     private val submittedAtRealtimeMs = AtomicLong(0L)
     private val receivedAnyResult = AtomicBoolean(false)
@@ -79,7 +85,7 @@ internal class HandLandmarkerEngine(
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
-                .setNumHands(1)
+                .setNumHands(MAX_HANDS)
                 .setMinHandDetectionConfidence(0.55f)
                 .setMinHandPresenceConfidence(0.55f)
                 .setMinTrackingConfidence(0.5f)
@@ -93,8 +99,8 @@ internal class HandLandmarkerEngine(
 
             handLandmarker = HandLandmarker.createFromOptions(context, options)
             activeDelegate = if (delegate == Delegate.GPU) DelegateType.GPU else DelegateType.CPU
-            inFlight.set(false)
-            Log.i(TAG, "HandLandmarker initialized with $activeDelegate delegate")
+            releaseInFlightSlot()
+            Log.i(TAG, "HandLandmarker initialized with $activeDelegate delegate (numHands=$MAX_HANDS)")
             true
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to initialize HandLandmarker with $delegate", t)
@@ -102,18 +108,24 @@ internal class HandLandmarkerEngine(
         }
     }
 
+    fun isIdle(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (inFlight.get() && now - submittedAtRealtimeMs.get() > IN_FLIGHT_TIMEOUT_MS) {
+            releaseInFlightSlot()
+        }
+        return !inFlight.get() && !isClosed.get() && handLandmarker != null
+    }
+
     /**
-     * Submits an upright, already horizontally mirrored ARGB_8888 bitmap for async inference.
-     * Drops frames whenever a previous inference is still in flight to keep lag minimal and
-     * avoid mutating the shared bitmap while native code reads it.
+     * Submits an upright, horizontally mirrored ARGB_8888 bitmap for async inference.
+     * When this returns true, [onRelease] will be invoked once native code finishes reading the bitmap.
      */
-    fun detectAsync(bitmap: Bitmap): Boolean {
+    fun detectAsync(bitmap: Bitmap, onRelease: () -> Unit): Boolean {
         if (isClosed.get()) return false
         val now = SystemClock.uptimeMillis()
 
-        // Guard against a wedged native callback so tracking recovers automatically.
         if (inFlight.get() && now - submittedAtRealtimeMs.get() > IN_FLIGHT_TIMEOUT_MS) {
-            inFlight.set(false)
+            releaseInFlightSlot()
         }
         if (!inFlight.compareAndSet(false, true)) {
             return false
@@ -125,6 +137,7 @@ internal class HandLandmarkerEngine(
             return false
         }
 
+        inFlightRelease.set(onRelease)
         return try {
             val timestampMs = nextTimestamp(now)
             submittedAtRealtimeMs.set(now)
@@ -134,11 +147,17 @@ internal class HandLandmarkerEngine(
             landmarker.detectAsync(mpImage, timestampMs)
             true
         } catch (t: Throwable) {
-            inFlight.set(false)
+            releaseInFlightSlot()
             Log.w(TAG, "detectAsync failed", t)
             onError(t.message ?: "Hand tracking error")
             false
         }
+    }
+
+    private fun releaseInFlightSlot() {
+        val release = inFlightRelease.getAndSet(null)
+        inFlight.set(false)
+        release?.invoke()
     }
 
     private fun nextTimestamp(candidate: Long): Long {
@@ -159,30 +178,32 @@ internal class HandLandmarkerEngine(
         val finishedAt = SystemClock.uptimeMillis()
         val latencyMs = (finishedAt - submittedAtRealtimeMs.get()).coerceAtLeast(0L)
         receivedAnyResult.set(true)
-        inFlight.set(false)
+        releaseInFlightSlot()
 
         if (isClosed.get()) return
 
-        val firstHand = result.landmarks().firstOrNull()
-        val landmarks = firstHand?.mapIndexed { index, lm ->
-            HandLandmark(index = index, x = lm.x(), y = lm.y(), z = lm.z())
-        } ?: emptyList()
-
-        // Input is horizontally mirrored to match the front camera PreviewView, so swap label.
-        val rawCategory = result.handedness()
-            .firstOrNull()
-            ?.firstOrNull()
-            ?.categoryName()
-        val handedness = when (rawCategory) {
-            "Left" -> Handedness.RIGHT
-            "Right" -> Handedness.LEFT
-            else -> Handedness.UNKNOWN
+        val allLandmarks = result.landmarks()
+        val allHandedness = result.handedness()
+        val hands = allLandmarks.mapIndexed { handIdx, handPoints ->
+            val landmarks = handPoints.mapIndexed { lmIdx, lm ->
+                HandLandmark(index = lmIdx, x = lm.x(), y = lm.y(), z = lm.z())
+            }
+            val rawCategory = allHandedness
+                .getOrNull(handIdx)
+                ?.firstOrNull()
+                ?.categoryName()
+            // Input is horizontally mirrored to match PreviewView, so swap Left/Right labels.
+            val handedness = when (rawCategory) {
+                "Left" -> Handedness.RIGHT
+                "Right" -> Handedness.LEFT
+                else -> Handedness.UNKNOWN
+            }
+            RawHand(landmarks = landmarks, handedness = handedness)
         }
 
         onResult(
             EngineResult(
-                landmarks = landmarks,
-                handedness = handedness,
+                hands = hands,
                 frameWidth = if (inputWidth > 0) inputWidth else lastFrameWidth,
                 frameHeight = if (inputHeight > 0) inputHeight else lastFrameHeight,
                 timestampMs = result.timestampMs(),
@@ -193,8 +214,8 @@ internal class HandLandmarkerEngine(
     }
 
     private fun handleRuntimeError(error: RuntimeException) {
-        inFlight.set(false)
-        Log.e(TAG, "MediaPipe runtime error on $activeDelegate", error)
+        releaseInFlightSlot()
+        Log.e(TAG, "MediaPipe hand runtime error on $activeDelegate", error)
         if (!isClosed.get() && activeDelegate == DelegateType.GPU && !gpuFallbackAttempted && !receivedAnyResult.get()) {
             gpuFallbackAttempted = true
             synchronized(lock) {
@@ -220,7 +241,7 @@ internal class HandLandmarkerEngine(
                 Log.w(TAG, "Error closing HandLandmarker", t)
             } finally {
                 handLandmarker = null
-                inFlight.set(false)
+                releaseInFlightSlot()
                 activeDelegate = DelegateType.UNINITIALIZED
             }
         }
@@ -229,6 +250,7 @@ internal class HandLandmarkerEngine(
     private companion object {
         const val TAG = "HandLandmarkerEngine"
         const val MODEL_ASSET_NAME = "hand_landmarker.task"
+        const val MAX_HANDS = 2
         const val IN_FLIGHT_TIMEOUT_MS = 1_500L
     }
 }

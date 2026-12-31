@@ -102,6 +102,7 @@ enum class TrackingHint {
     MOVE_BACK,
     MORE_LIGHT,
     LOW_POWER_IDLE,
+    TWO_HANDS_USING_FIRST,
 }
 
 enum class DelegateType {
@@ -152,22 +153,54 @@ enum class TrackingCameraState {
     ERROR,
 }
 
+/**
+ * One detected hand in the frame. Exactly one hand is marked [isPrimary] for cursor control.
+ */
+data class DetectedHand(
+    val landmarks: List<HandLandmark>,
+    val handedness: Handedness,
+    val pose: PoseClassification,
+    val indexTip: NormalizedPoint?,
+    val handSpan: Float,
+    val isPrimary: Boolean,
+) {
+    val hasValidLandmarks: Boolean get() = landmarks.size == HandLandmarkIndex.LANDMARK_COUNT
+    val isPointing: Boolean get() = pose == PoseClassification.POINTING && indexTip != null
+}
+
+/**
+ * Lightweight face landmark payload (normalized upright mirrored coordinates).
+ */
+data class FaceMeshData(
+    val landmarks: List<NormalizedPoint>,
+    val frameWidth: Int,
+    val frameHeight: Int,
+    val latencyMs: Long,
+    val delegate: DelegateType,
+)
+
 data class HandTrackingFrame(
     val timestampMs: Long = 0L,
-    val landmarks: List<HandLandmark> = emptyList(),
-    val handedness: Handedness = Handedness.UNKNOWN,
-    val pose: PoseClassification = PoseClassification.NO_HAND,
-    val indexTip: NormalizedPoint? = null,
-    val handSpan: Float = 0f,
+    val hands: List<DetectedHand> = emptyList(),
+    val face: FaceMeshData? = null,
     val averageLuma: Float = 128f,
     val frameWidth: Int = 0,
     val frameHeight: Int = 0,
     val fps: Float = 0f,
     val inferenceLatencyMs: Long = 0L,
+    val faceLatencyMs: Long = 0L,
     val delegate: DelegateType = DelegateType.UNINITIALIZED,
     val frameRateMode: FrameRateMode = FrameRateMode.NORMAL,
     val hint: TrackingHint = TrackingHint.SHOW_HAND,
 ) {
-    val hasHand: Boolean get() = landmarks.size == HandLandmarkIndex.LANDMARK_COUNT
-    val isPointing: Boolean get() = pose == PoseClassification.POINTING && indexTip != null
+    val primaryHand: DetectedHand? get() = hands.firstOrNull { it.isPrimary } ?: hands.firstOrNull()
+    val landmarks: List<HandLandmark> get() = primaryHand?.landmarks ?: emptyList()
+    val handedness: Handedness get() = primaryHand?.handedness ?: Handedness.UNKNOWN
+    val pose: PoseClassification get() = primaryHand?.pose ?: PoseClassification.NO_HAND
+    val indexTip: NormalizedPoint? get() = primaryHand?.indexTip
+    val handSpan: Float get() = primaryHand?.handSpan ?: 0f
+    val hasHand: Boolean get() = primaryHand?.hasValidLandmarks == true
+    val hasFace: Boolean get() = face != null && face.landmarks.isNotEmpty()
+    val twoHandsDetected: Boolean get() = hands.size >= 2
+    val isPointing: Boolean get() = primaryHand?.isPointing == true
 }

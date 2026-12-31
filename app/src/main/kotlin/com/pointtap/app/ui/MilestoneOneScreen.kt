@@ -738,4 +738,5 @@ private fun hintToMessage(hint: TrackingHint): String? = when (hint) {
     TrackingHint.MOVE_BACK -> "Move slightly back so all 21 landmarks fit on screen."
     TrackingHint.MORE_LIGHT -> "More light will improve tracking stability."
     TrackingHint.LOW_POWER_IDLE -> "No hand for 10 s — lowered frame rate to save battery."
+    TrackingHint.TWO_HANDS_USING_FIRST -> "Two hands detected — following your first hand."
 }

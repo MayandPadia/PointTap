@@ -20,9 +20,13 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.pointtap.core.model.DelegateType
+import com.pointtap.core.model.DetectedHand
+import com.pointtap.core.model.FaceMeshData
 import com.pointtap.core.model.FrameRateMode
 import com.pointtap.core.model.HandLandmarkIndex
 import com.pointtap.core.model.HandTrackingFrame
+import com.pointtap.core.model.NormalizedPoint
 import com.pointtap.core.model.PoseClassification
 import com.pointtap.core.model.TrackingCameraState
 import com.pointtap.core.model.TrackingHint
@@ -33,18 +37,26 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.hypot
 
 /**
- * Coordinates CameraX front-camera streaming with on-device MediaPipe hand tracking.
+ * Coordinates CameraX front-camera streaming with simultaneous dual-hand (up to 2 hands)
+ * and face landmark detection strictly on-device.
  *
- * - Keeps all processing strictly in memory; no frames are ever saved or sent anywhere.
- * - Mirrors front-camera frames horizontally to align with CameraX PreviewView.
- * - Drops analysis rate to ~5 fps after 10 s with no hand detected to save battery.
+ * Uses a small pre-allocated bitmap pool with reference counting so both MediaPipe engines
+ * process mirrored upright frames concurrently without tearing, blocking, or saving frames.
  */
 class CameraHandTracker(
     private val context: Context,
 ) {
+    private class BitmapSlot(
+        val bitmap: Bitmap,
+        val canvas: Canvas,
+        val refCount: AtomicInteger = AtomicInteger(0),
+    )
+
     private val _cameraState = MutableStateFlow(TrackingCameraState.STOPPED)
     val cameraState: StateFlow<TrackingCameraState> = _cameraState.asStateFlow()
 
@@ -62,15 +74,21 @@ class CameraHandTracker(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCamera: Camera? = null
-    private var engine: HandLandmarkerEngine? = null
+    private var handEngine: HandLandmarkerEngine? = null
+    private var faceEngine: FaceLandmarkerEngine? = null
     private var currentPreviewView: PreviewView? = null
-    private var isStarted = AtomicBoolean(false)
+    private val isStarted = AtomicBoolean(false)
 
-    // Reusable in-memory buffers to avoid per-frame allocations.
+    @Volatile
+    private var faceTrackingEnabled = true
+
+    // Reusable in-memory buffers to avoid per-frame GC allocations.
     private var rawBitmap: Bitmap? = null
-    private var uprightBitmap: Bitmap? = null
     private var rowBuffer: ByteArray? = null
-    private var uprightCanvas: Canvas? = null
+    private val poolLock = Any()
+    private val bitmapPool = mutableListOf<BitmapSlot>()
+    private var poolWidth = 0
+    private var poolHeight = 0
     private val transformMatrix = Matrix()
 
     // Tracking telemetry & idle power-saving state.
@@ -78,14 +96,36 @@ class CameraHandTracker(
     private val lastSubmissionMs = AtomicLong(0L)
     private val frameCounter = AtomicLong(0L)
 
+    private val stateLock = Any()
+    private var latestHands: List<DetectedHand> = emptyList()
+    private var latestFace: FaceMeshData? = null
+    private var latestFrameWidth = 0
+    private var latestFrameHeight = 0
+    private var latestHandLatencyMs = 0L
+    private var latestFaceLatencyMs = 0L
+    private var latestDelegate = DelegateType.UNINITIALIZED
+    private var latestTimestampMs = 0L
+    private var lastPrimaryWrist: NormalizedPoint? = null
+
     @Volatile
     private var smoothedFps = 0f
 
     @Volatile
-    private var lastResultTimestampMs = 0L
+    private var lastHandResultAtMs = 0L
 
     @Volatile
     private var latestAverageLuma = 128f
+
+    fun setFaceTrackingEnabled(enabled: Boolean) {
+        faceTrackingEnabled = enabled
+        if (!enabled) {
+            synchronized(stateLock) {
+                latestFace = null
+                latestFaceLatencyMs = 0L
+                publishCombinedFrameLocked(SystemClock.uptimeMillis())
+            }
+        }
+    }
 
     fun start(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
         if (isStarted.get() && currentPreviewView === previewView && _cameraState.value == TrackingCameraState.ACTIVE) {
@@ -98,27 +138,43 @@ class CameraHandTracker(
 
         val now = SystemClock.uptimeMillis()
         lastHandSeenMs.set(now)
-        lastResultTimestampMs = 0L
+        lastHandResultAtMs = 0L
         smoothedFps = 0f
 
         analysisExecutor.execute {
             if (!isStarted.get()) return@execute
-            if (engine == null) {
-                val created = HandLandmarkerEngine(
+            if (handEngine == null) {
+                val createdHand = HandLandmarkerEngine(
                     context = context.applicationContext,
-                    onResult = ::onEngineResult,
+                    onResult = ::onHandResult,
                     onError = { message ->
                         _errorMessage.value = message
                         _cameraState.value = TrackingCameraState.ERROR
                     },
                 )
-                if (!created.initialize()) {
+                if (!createdHand.initialize()) {
                     _errorMessage.value = "Could not load hand tracking model."
                     _cameraState.value = TrackingCameraState.ERROR
                     isStarted.set(false)
                     return@execute
                 }
-                engine = created
+                handEngine = createdHand
+            }
+
+            if (faceEngine == null) {
+                val createdFace = FaceLandmarkerEngine(
+                    context = context.applicationContext,
+                    onResult = ::onFaceResult,
+                    onError = { message ->
+                        // Face overlay is non-blocking; log/keep hand tracking running if face fails.
+                        Log.w(TAG, "Face tracking unavailable: $message")
+                    },
+                )
+                if (createdFace.initialize()) {
+                    faceEngine = createdFace
+                } else {
+                    Log.w(TAG, "Could not load face tracking model; continuing with hands only.")
+                }
             }
 
             ContextCompat.getMainExecutor(context).execute {
@@ -237,7 +293,8 @@ class CameraHandTracker(
     private fun analyzeImage(imageProxy: ImageProxy) {
         try {
             if (!isStarted.get()) return
-            val localEngine = engine ?: return
+            val localHand = handEngine ?: return
+            val localFace = if (faceTrackingEnabled) faceEngine else null
 
             val now = SystemClock.uptimeMillis()
             val idleMs = now - lastHandSeenMs.get()
@@ -247,13 +304,35 @@ class CameraHandTracker(
                 return
             }
 
-            val bitmap = copyToUprightMirroredBitmap(imageProxy) ?: return
-
-            if (frameCounter.incrementAndGet() % LUMA_SAMPLE_EVERY_N_FRAMES == 0L) {
-                latestAverageLuma = FrameBrightnessEstimator.estimateAverageLuma(bitmap)
+            val submitHand = localHand.isIdle()
+            val submitFace = localFace?.isIdle() == true
+            if (!submitHand && !submitFace) {
+                return
             }
 
-            if (localEngine.detectAsync(bitmap)) {
+            val slot = copyToPooledUprightMirroredBitmap(imageProxy) ?: return
+            val expectedRefs = (if (submitHand) 1 else 0) + (if (submitFace) 1 else 0)
+            slot.refCount.set(expectedRefs)
+
+            if (frameCounter.incrementAndGet() % LUMA_SAMPLE_EVERY_N_FRAMES == 0L) {
+                latestAverageLuma = FrameBrightnessEstimator.estimateAverageLuma(slot.bitmap)
+            }
+
+            var anySubmitted = false
+            if (submitHand) {
+                val accepted = localHand.detectAsync(slot.bitmap) {
+                    releaseSlot(slot)
+                }
+                if (accepted) anySubmitted = true else releaseSlot(slot)
+            }
+            if (submitFace) {
+                val accepted = localFace.detectAsync(slot.bitmap) {
+                    releaseSlot(slot)
+                }
+                if (accepted) anySubmitted = true else releaseSlot(slot)
+            }
+
+            if (anySubmitted) {
                 lastSubmissionMs.set(now)
             }
         } catch (t: Throwable) {
@@ -263,11 +342,18 @@ class CameraHandTracker(
         }
     }
 
-    private fun copyToUprightMirroredBitmap(imageProxy: ImageProxy): Bitmap? {
+    private fun copyToPooledUprightMirroredBitmap(imageProxy: ImageProxy): BitmapSlot? {
         val plane = imageProxy.planes.firstOrNull() ?: return null
         val srcWidth = imageProxy.width
         val srcHeight = imageProxy.height
         if (srcWidth <= 0 || srcHeight <= 0) return null
+
+        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
+        val swapDimensions = rotationDegrees == 90 || rotationDegrees == 270
+        val dstWidth = if (swapDimensions) srcHeight else srcWidth
+        val dstHeight = if (swapDimensions) srcWidth else srcHeight
+
+        val slot = acquirePoolSlot(dstWidth, dstHeight) ?: return null
 
         val raw = ensureRawBitmap(srcWidth, srcHeight)
         copyRgbaPlaneIntoBitmap(
@@ -279,14 +365,6 @@ class CameraHandTracker(
             target = raw,
         )
 
-        val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-        val swapDimensions = rotationDegrees == 90 || rotationDegrees == 270
-        val dstWidth = if (swapDimensions) srcHeight else srcWidth
-        val dstHeight = if (swapDimensions) srcWidth else srcHeight
-
-        val upright = ensureUprightBitmap(dstWidth, dstHeight)
-        val canvas = uprightCanvas ?: Canvas(upright).also { uprightCanvas = it }
-
         transformMatrix.reset()
         transformMatrix.postTranslate(-srcWidth / 2f, -srcHeight / 2f)
         transformMatrix.postRotate(rotationDegrees.toFloat())
@@ -294,8 +372,33 @@ class CameraHandTracker(
         transformMatrix.postScale(-1f, 1f)
         transformMatrix.postTranslate(dstWidth / 2f, dstHeight / 2f)
 
-        canvas.drawBitmap(raw, transformMatrix, null)
-        return upright
+        slot.canvas.drawBitmap(raw, transformMatrix, null)
+        return slot
+    }
+
+    private fun acquirePoolSlot(width: Int, height: Int): BitmapSlot? = synchronized(poolLock) {
+        if (width != poolWidth || height != poolHeight) {
+            bitmapPool.forEach { it.bitmap.recycle() }
+            bitmapPool.clear()
+            poolWidth = width
+            poolHeight = height
+        }
+        val existing = bitmapPool.firstOrNull { it.refCount.get() == 0 && !it.bitmap.isRecycled }
+        if (existing != null) {
+            existing.refCount.set(1)
+            return existing
+        }
+        if (bitmapPool.size < MAX_POOL_SIZE) {
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val slot = BitmapSlot(bitmap = bitmap, canvas = Canvas(bitmap), refCount = AtomicInteger(1))
+            bitmapPool.add(slot)
+            return slot
+        }
+        return null
+    }
+
+    private fun releaseSlot(slot: BitmapSlot) {
+        slot.refCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
     }
 
     private fun copyRgbaPlaneIntoBitmap(
@@ -313,7 +416,6 @@ class CameraHandTracker(
             return
         }
 
-        // Some devices pad RGBA rows; strip row padding before uploading to the Bitmap.
         val requiredSize = expectedRowBytes * height
         val packed = rowBuffer?.takeIf { it.size >= requiredSize }
             ?: ByteArray(requiredSize).also { rowBuffer = it }
@@ -337,69 +439,122 @@ class CameraHandTracker(
         }
     }
 
-    private fun ensureUprightBitmap(width: Int, height: Int): Bitmap {
-        val existing = uprightBitmap
-        if (existing != null && existing.width == width && existing.height == height && !existing.isRecycled) {
-            return existing
-        }
-        existing?.recycle()
-        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-            uprightBitmap = it
-            uprightCanvas = Canvas(it)
-        }
-    }
-
-    private fun onEngineResult(result: HandLandmarkerEngine.EngineResult) {
+    private fun onHandResult(result: HandLandmarkerEngine.EngineResult) {
         val now = SystemClock.uptimeMillis()
-        val prevTimestamp = lastResultTimestampMs
-        lastResultTimestampMs = now
+        val prevTimestamp = lastHandResultAtMs
+        lastHandResultAtMs = now
         if (prevTimestamp > 0L) {
             val dt = (now - prevTimestamp).coerceAtLeast(1L)
             val instantFps = 1000f / dt
             smoothedFps = if (smoothedFps == 0f) instantFps else smoothedFps * 0.8f + instantFps * 0.2f
         }
 
-        val hasHand = result.landmarks.size == HandLandmarkIndex.LANDMARK_COUNT
-        if (hasHand) {
+        if (result.hands.isNotEmpty()) {
             lastHandSeenMs.set(now)
         }
 
-        val idleMs = now - lastHandSeenMs.get()
+        synchronized(stateLock) {
+            val primaryIdx = choosePrimaryHandIndex(result.hands)
+            val detectedHands = result.hands.mapIndexed { idx, raw ->
+                val pose = HandPoseClassifier.classify(raw.landmarks)
+                val handSpan = HandPoseClassifier.computeHandSpan(raw.landmarks)
+                val tip = if (raw.landmarks.size == HandLandmarkIndex.LANDMARK_COUNT) {
+                    raw.landmarks[HandLandmarkIndex.INDEX_TIP].toNormalizedPoint()
+                } else {
+                    null
+                }
+                DetectedHand(
+                    landmarks = raw.landmarks,
+                    handedness = raw.handedness,
+                    pose = pose,
+                    indexTip = tip,
+                    handSpan = handSpan,
+                    isPrimary = idx == primaryIdx,
+                )
+            }
+            // Keep primary hand first in the list for deterministic consumers.
+            latestHands = detectedHands.sortedByDescending { it.isPrimary }
+            latestFrameWidth = result.frameWidth
+            latestFrameHeight = result.frameHeight
+            latestHandLatencyMs = result.latencyMs
+            latestDelegate = result.delegate
+            latestTimestampMs = result.timestampMs
+            publishCombinedFrameLocked(now)
+        }
+    }
+
+    private fun onFaceResult(faceData: FaceMeshData?) {
+        val now = SystemClock.uptimeMillis()
+        synchronized(stateLock) {
+            latestFace = if (faceTrackingEnabled) faceData else null
+            latestFaceLatencyMs = faceData?.latencyMs ?: 0L
+            if (faceData != null && latestFrameWidth == 0) {
+                latestFrameWidth = faceData.frameWidth
+                latestFrameHeight = faceData.frameHeight
+            }
+            publishCombinedFrameLocked(now)
+        }
+    }
+
+    /**
+     * Locks onto the first detected hand while two hands are visible by matching the wrist
+     * closest to the previously tracked primary wrist.
+     */
+    private fun choosePrimaryHandIndex(hands: List<HandLandmarkerEngine.RawHand>): Int {
+        if (hands.isEmpty()) {
+            lastPrimaryWrist = null
+            return -1
+        }
+        val prevWrist = lastPrimaryWrist
+        if (hands.size == 1 || prevWrist == null) {
+            val wrist = hands[0].landmarks.getOrNull(HandLandmarkIndex.WRIST)?.toNormalizedPoint()
+            lastPrimaryWrist = wrist
+            return 0
+        }
+
+        var bestIdx = 0
+        var bestDist = Float.MAX_VALUE
+        hands.forEachIndexed { idx, hand ->
+            val wrist = hand.landmarks.getOrNull(HandLandmarkIndex.WRIST) ?: return@forEachIndexed
+            val dist = hypot(wrist.x - prevWrist.x, wrist.y - prevWrist.y)
+            if (dist < bestDist) {
+                bestDist = dist
+                bestIdx = idx
+            }
+        }
+        val chosenIdx = if (bestDist <= PRIMARY_HAND_MATCH_THRESHOLD) bestIdx else 0
+        lastPrimaryWrist = hands[chosenIdx].landmarks.getOrNull(HandLandmarkIndex.WRIST)?.toNormalizedPoint()
+        return chosenIdx
+    }
+
+    private fun publishCombinedFrameLocked(nowUptimeMs: Long) {
+        val idleMs = nowUptimeMs - lastHandSeenMs.get()
         val frameRateMode = if (idleMs >= IDLE_THROTTLE_AFTER_MS) {
             FrameRateMode.LOW_POWER_IDLE
         } else {
             FrameRateMode.NORMAL
         }
-
-        val pose = HandPoseClassifier.classify(result.landmarks)
-        val handSpan = HandPoseClassifier.computeHandSpan(result.landmarks)
-        val indexTip = if (hasHand) {
-            result.landmarks[HandLandmarkIndex.INDEX_TIP].toNormalizedPoint()
-        } else {
-            null
-        }
-
+        val primary = latestHands.firstOrNull { it.isPrimary } ?: latestHands.firstOrNull()
         val hint = chooseHint(
-            hasHand = hasHand,
-            pose = pose,
-            handSpan = handSpan,
+            hasHand = primary?.hasValidLandmarks == true,
+            twoHands = latestHands.size >= 2,
+            pose = primary?.pose ?: PoseClassification.NO_HAND,
+            handSpan = primary?.handSpan ?: 0f,
             averageLuma = latestAverageLuma,
             frameRateMode = frameRateMode,
         )
 
         _frameFlow.value = HandTrackingFrame(
-            timestampMs = result.timestampMs,
-            landmarks = result.landmarks,
-            handedness = result.handedness,
-            pose = pose,
-            indexTip = indexTip,
-            handSpan = handSpan,
+            timestampMs = latestTimestampMs,
+            hands = latestHands,
+            face = latestFace,
             averageLuma = latestAverageLuma,
-            frameWidth = result.frameWidth,
-            frameHeight = result.frameHeight,
+            frameWidth = latestFrameWidth,
+            frameHeight = latestFrameHeight,
             fps = smoothedFps,
-            inferenceLatencyMs = result.latencyMs,
-            delegate = result.delegate,
+            inferenceLatencyMs = latestHandLatencyMs,
+            faceLatencyMs = latestFaceLatencyMs,
+            delegate = latestDelegate,
             frameRateMode = frameRateMode,
             hint = hint,
         )
@@ -407,6 +562,7 @@ class CameraHandTracker(
 
     private fun chooseHint(
         hasHand: Boolean,
+        twoHands: Boolean,
         pose: PoseClassification,
         handSpan: Float,
         averageLuma: Float,
@@ -417,6 +573,7 @@ class CameraHandTracker(
         !hasHand -> TrackingHint.SHOW_HAND
         handSpan < HandPoseClassifier.MIN_RECOMMENDED_HAND_SPAN -> TrackingHint.MOVE_CLOSER
         handSpan > HandPoseClassifier.MAX_RECOMMENDED_HAND_SPAN -> TrackingHint.MOVE_BACK
+        twoHands && pose == PoseClassification.POINTING -> TrackingHint.TWO_HANDS_USING_FIRST
         pose != PoseClassification.POINTING -> TrackingHint.POINT_WITH_INDEX
         else -> TrackingHint.NONE
     }
@@ -431,6 +588,11 @@ class CameraHandTracker(
             Log.w(TAG, "Failed to unbind CameraX", t)
         }
         cameraProvider = null
+        synchronized(stateLock) {
+            latestHands = emptyList()
+            latestFace = null
+            lastPrimaryWrist = null
+        }
         _cameraState.value = TrackingCameraState.STOPPED
         _frameFlow.value = HandTrackingFrame()
     }
@@ -438,14 +600,19 @@ class CameraHandTracker(
     fun release() {
         stop()
         analysisExecutor.execute {
-            engine?.close()
-            engine = null
+            handEngine?.close()
+            handEngine = null
+            faceEngine?.close()
+            faceEngine = null
             rawBitmap?.recycle()
             rawBitmap = null
-            uprightBitmap?.recycle()
-            uprightBitmap = null
-            uprightCanvas = null
             rowBuffer = null
+            synchronized(poolLock) {
+                bitmapPool.forEach { it.bitmap.recycle() }
+                bitmapPool.clear()
+                poolWidth = 0
+                poolHeight = 0
+            }
         }
         analysisExecutor.shutdown()
     }
@@ -453,8 +620,10 @@ class CameraHandTracker(
     private companion object {
         const val TAG = "CameraHandTracker"
         val TARGET_ANALYSIS_SIZE = Size(640, 480)
+        const val MAX_POOL_SIZE = 4
         const val IDLE_THROTTLE_AFTER_MS = 10_000L
         const val LOW_POWER_INTERVAL_MS = 200L
         const val LUMA_SAMPLE_EVERY_N_FRAMES = 15L
+        const val PRIMARY_HAND_MATCH_THRESHOLD = 0.28f
     }
 }
