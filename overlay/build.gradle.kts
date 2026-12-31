@@ -18,5 +18,6 @@ android {
 
 dependencies {
     api(project(":core"))
+    api(project(":actions"))
     implementation(libs.androidx.core.ktx)
 }

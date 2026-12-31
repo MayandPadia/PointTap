@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pointtap_accessibility_summary">Tap and swipe with your index finger without reading your screen.</string>
+    <string name="pointtap_accessibility_description">PointTap uses this to tap and swipe for you. It does not read your screen.</string>
+</resources>

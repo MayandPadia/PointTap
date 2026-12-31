@@ -11,8 +11,8 @@ android {
         applicationId = "com.pointtap.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.3.0-m3"
+        versionCode = 5
+        versionName = "0.4.0-m4"
 
         vectorDrawables {
             useSupportLibrary = true

@@ -6,8 +6,8 @@ Operate your Android phone with your index finger in front of the front camera�
 
 - [x] **Milestone 1** — Camera preview with hand landmarks
 - [x] **Milestone 2** — Simultaneous dual-hand + face detection, One Euro smoothed cursor, and 4-dot calibration
-- [x] **Milestone 3** — Gesture state machine (unit tested), hold-to-tap dwell arc + ripple, and Practice screen (tap 5, scroll list, drag card) (current)
-- [ ] **Milestone 4** — System-wide tap via Accessibility Service (`dispatchGesture`, `canRetrieveWindowContent=false`), `TYPE_ACCESSIBILITY_OVERLAY`, foreground camera service with Stop notification button, and onboarding permissions disclosure
+- [x] **Milestone 3** — Gesture state machine (unit tested), hold-to-tap dwell arc + ripple, and Practice screen (tap 5, scroll list, drag card)
+- [x] **Milestone 4** — System-wide tap via Accessibility Service (`dispatchGesture`, `canRetrieveWindowContent=false`), `TYPE_ACCESSIBILITY_OVERLAY`, foreground camera service with Stop notification button, and Permissions disclosure (current)
 - [ ] **Milestone 5** — Floating 2×4 dock, scroll & swipe anchor mode, drag-and-drop, Welcome/Home/Settings screens, pause/resume badge (1.5 s hold), sound & vibration, and final polish
 
 ## Architecture

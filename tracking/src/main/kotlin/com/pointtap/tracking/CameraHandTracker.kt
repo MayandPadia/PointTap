@@ -74,9 +74,11 @@ class CameraHandTracker(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCamera: Camera? = null
+    private var activeImageAnalysis: ImageAnalysis? = null
     private var handEngine: HandLandmarkerEngine? = null
     private var faceEngine: FaceLandmarkerEngine? = null
     private var currentPreviewView: PreviewView? = null
+    private var isHeadlessMode = false
     private val isStarted = AtomicBoolean(false)
 
     @Volatile
@@ -127,11 +129,35 @@ class CameraHandTracker(
         }
     }
 
+    fun updateTargetRotation(displayRotation: Int) {
+        activeImageAnalysis?.targetRotation = displayRotation
+    }
+
     fun start(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
-        if (isStarted.get() && currentPreviewView === previewView && _cameraState.value == TrackingCameraState.ACTIVE) {
+        if (isStarted.get() && !isHeadlessMode && currentPreviewView === previewView && _cameraState.value == TrackingCameraState.ACTIVE) {
             return
         }
+        startInternal(lifecycleOwner = lifecycleOwner, previewView = previewView, headless = false)
+    }
+
+    /**
+     * Binds ImageAnalysis only (no Preview surface) for running inside a camera foreground service
+     * while the user interacts with other apps or the home screen.
+     */
+    fun startHeadless(lifecycleOwner: LifecycleOwner) {
+        if (isStarted.get() && isHeadlessMode && _cameraState.value == TrackingCameraState.ACTIVE) {
+            return
+        }
+        startInternal(lifecycleOwner = lifecycleOwner, previewView = null, headless = true)
+    }
+
+    private fun startInternal(
+        lifecycleOwner: LifecycleOwner,
+        previewView: PreviewView?,
+        headless: Boolean,
+    ) {
         currentPreviewView = previewView
+        isHeadlessMode = headless
         _errorMessage.value = null
         _cameraState.value = TrackingCameraState.STARTING
         isStarted.set(true)
@@ -166,7 +192,6 @@ class CameraHandTracker(
                     context = context.applicationContext,
                     onResult = ::onFaceResult,
                     onError = { message ->
-                        // Face overlay is non-blocking; log/keep hand tracking running if face fails.
                         Log.w(TAG, "Face tracking unavailable: $message")
                     },
                 )
@@ -184,7 +209,7 @@ class CameraHandTracker(
         }
     }
 
-    private fun bindCamera(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
+    private fun bindCamera(lifecycleOwner: LifecycleOwner, previewView: PreviewView?) {
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
             if (!isStarted.get()) return@addListener
@@ -211,13 +236,6 @@ class CameraHandTracker(
                     )
                     .build()
 
-                val preview = Preview.Builder()
-                    .setResolutionSelector(resolutionSelector)
-                    .build()
-                    .also { useCase ->
-                        useCase.surfaceProvider = previewView.surfaceProvider
-                    }
-
                 val imageAnalysis = ImageAnalysis.Builder()
                     .setResolutionSelector(resolutionSelector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -226,14 +244,29 @@ class CameraHandTracker(
                     .also { useCase ->
                         useCase.setAnalyzer(analysisExecutor, ::analyzeImage)
                     }
+                activeImageAnalysis = imageAnalysis
 
                 provider.unbindAll()
-                val camera = provider.bindToLifecycle(
-                    lifecycleOwner,
-                    cameraSelector,
-                    preview,
-                    imageAnalysis,
-                )
+                val camera = if (previewView != null) {
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .build()
+                        .also { useCase ->
+                            useCase.surfaceProvider = previewView.surfaceProvider
+                        }
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        cameraSelector,
+                        preview,
+                        imageAnalysis,
+                    )
+                } else {
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        cameraSelector,
+                        imageAnalysis,
+                    )
+                }
                 activeCamera = camera
                 observeCameraState(lifecycleOwner, camera)
             } catch (t: Throwable) {
@@ -582,6 +615,8 @@ class CameraHandTracker(
         if (!isStarted.getAndSet(false)) return
         currentPreviewView = null
         activeCamera = null
+        activeImageAnalysis = null
+        isHeadlessMode = false
         try {
             cameraProvider?.unbindAll()
         } catch (t: Throwable) {
