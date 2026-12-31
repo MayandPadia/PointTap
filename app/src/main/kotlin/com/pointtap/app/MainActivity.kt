@@ -16,31 +16,49 @@ import androidx.camera.view.PreviewView
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pointtap.app.ui.CURSOR_TEST_TARGETS
 import com.pointtap.app.ui.CalibrationScreen
 import com.pointtap.app.ui.CameraPermissionScreen
 import com.pointtap.app.ui.MilestoneTwoScreen
+import com.pointtap.app.ui.PracticeScreen
 import com.pointtap.app.ui.PreviewBackdrop
 import com.pointtap.app.ui.theme.PointTapTheme
 import com.pointtap.core.model.CalibrationMapper
 import com.pointtap.core.model.NormalizedPoint
 import com.pointtap.filtering.OneEuroFilter2D
+import com.pointtap.gesture.GestureConfig
+import com.pointtap.gesture.GestureEvent
+import com.pointtap.gesture.GestureSnapshot
+import com.pointtap.gesture.GestureStateMachine
 import com.pointtap.settings.SharedPreferencesSettingsRepository
 import com.pointtap.tracking.CameraHandTracker
 import kotlinx.coroutines.delay
+import kotlin.math.hypot
 
 private const val HAND_LOST_FADE_DELAY_MS = 300L
+
+private enum class AppRoute {
+    MAIN,
+    CALIBRATE,
+    PRACTICE,
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -56,14 +74,19 @@ class MainActivity : ComponentActivity() {
         setContent {
             val context = LocalContext.current
             val lifecycleOwner = LocalLifecycleOwner.current
+            val haptics = LocalHapticFeedback.current
+            val configuration = LocalConfiguration.current
+            val screenWidthDp = configuration.screenWidthDp.toFloat().coerceAtLeast(320f)
+            val screenHeightDp = configuration.screenHeightDp.toFloat().coerceAtLeast(480f)
 
             val preferences by settingsRepository.preferences.collectAsStateWithLifecycle()
             var hasCameraPermission by remember { mutableStateOf(isCameraPermissionGranted()) }
             var hasRequestedOnce by rememberSaveable { mutableStateOf(false) }
             var isPermanentlyDenied by remember { mutableStateOf(false) }
 
+            var routeName by rememberSaveable { mutableStateOf(AppRoute.MAIN.name) }
+            val route = remember(routeName) { AppRoute.valueOf(routeName) }
             var isUserStopped by rememberSaveable { mutableStateOf(false) }
-            var isCalibrating by rememberSaveable { mutableStateOf(false) }
             var isCursorMode by rememberSaveable { mutableStateOf(true) }
             var backdropName by rememberSaveable { mutableStateOf(PreviewBackdrop.DIM.name) }
             val backdrop = remember(backdropName) { PreviewBackdrop.valueOf(backdropName) }
@@ -75,12 +98,11 @@ class MainActivity : ComponentActivity() {
             val frame by tracker.frameFlow.collectAsStateWithLifecycle()
             val errorMessage by tracker.errorMessage.collectAsStateWithLifecycle()
 
-            // Sync face tracking preference into the tracker.
             LaunchedEffect(preferences.showFaceOverlay) {
                 tracker.setFaceTrackingEnabled(preferences.showFaceOverlay)
             }
 
-            // One Euro cursor smoothing & calibration mapping pipeline.
+            // One Euro smoothing + homography calibration mapping.
             val cursorFilter = remember { OneEuroFilter2D() }
             LaunchedEffect(preferences.tuning.smoothing) {
                 cursorFilter.applySmoothingLevel(preferences.tuning.smoothing)
@@ -107,7 +129,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Hand lost fade after 0.3 s (and reset filter so re-entry never lags across screen).
             LaunchedEffect(lastPointingAtMs, isCursorVisible, frame.isPointing) {
                 if (!isCursorVisible) return@LaunchedEffect
                 if (!frame.isPointing) {
@@ -118,6 +139,59 @@ class MainActivity : ComponentActivity() {
                         isCursorVisible = false
                         cursorFilter.reset()
                     }
+                }
+            }
+
+            // Main-screen hold-to-tap engine for the 5 64 dp guide targets.
+            val mainGestureMachine = remember {
+                GestureStateMachine(GestureConfig(holdDurationMs = preferences.holdDurationMs))
+            }
+            LaunchedEffect(preferences.holdDurationMs) {
+                mainGestureMachine.updateConfig(GestureConfig(holdDurationMs = preferences.holdDurationMs))
+            }
+            var mainGestureSnapshot by remember { mutableStateOf(GestureSnapshot()) }
+            var mainRippleCounter by remember { mutableIntStateOf(0) }
+            var mainRipplePoint by remember { mutableStateOf<NormalizedPoint?>(null) }
+            var mainTappedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+            val latestFrame by rememberUpdatedState(frame)
+            val latestCursor by rememberUpdatedState(cursorNormalized)
+            val latestRoute by rememberUpdatedState(route)
+            val latestIsCursorMode by rememberUpdatedState(isCursorMode)
+            val latestStopped by rememberUpdatedState(isUserStopped)
+
+            LaunchedEffect(screenWidthDp, screenHeightDp) {
+                while (true) {
+                    if (latestRoute == AppRoute.MAIN && latestIsCursorMode && !latestStopped) {
+                        val snap = mainGestureMachine.step(
+                            timestampMs = SystemClock.uptimeMillis(),
+                            isPointing = latestFrame.isPointing,
+                            cursor = latestCursor,
+                            viewportWidthDp = screenWidthDp,
+                            viewportHeightDp = screenHeightDp,
+                        )
+                        mainGestureSnapshot = snap
+                        for (ev in snap.events) {
+                            if (ev is GestureEvent.Tap) {
+                                mainRipplePoint = ev.point
+                                mainRippleCounter++
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val hit = CURSOR_TEST_TARGETS.firstOrNull { (_, pt) ->
+                                    hypot(
+                                        (ev.point.x - pt.x) * screenWidthDp,
+                                        (ev.point.y - pt.y) * screenHeightDp,
+                                    ) <= 38f
+                                }
+                                if (hit != null) {
+                                    val updated = mainTappedIds + hit.first
+                                    mainTappedIds = if (updated.size == CURSOR_TEST_TARGETS.size) emptySet() else updated
+                                }
+                            }
+                        }
+                    } else {
+                        mainGestureSnapshot = GestureSnapshot()
+                    }
+                    delay(25L)
                 }
             }
 
@@ -193,7 +267,8 @@ class MainActivity : ComponentActivity() {
                             onToggleTheme = { settingsRepository.setDarkTheme(!preferences.isDarkTheme) },
                         )
                     }
-                    isCalibrating -> {
+
+                    route == AppRoute.CALIBRATE -> {
                         CalibrationScreen(
                             frame = frame,
                             showFaceOverlay = preferences.showFaceOverlay,
@@ -203,20 +278,45 @@ class MainActivity : ComponentActivity() {
                             onComplete = { profile ->
                                 settingsRepository.saveCalibration(profile)
                                 cursorFilter.reset()
-                                isCalibrating = false
+                                routeName = AppRoute.MAIN.name
                                 isCursorMode = true
                             },
                             onCancel = {
-                                isCalibrating = false
+                                routeName = AppRoute.MAIN.name
                             },
                         )
                     }
+
+                    route == AppRoute.PRACTICE -> {
+                        PracticeScreen(
+                            frame = frame,
+                            cursorNormalized = cursorNormalized,
+                            preferences = preferences,
+                            onPreviewViewReady = { view ->
+                                if (previewView !== view) previewView = view
+                            },
+                            onFinish = {
+                                routeName = AppRoute.MAIN.name
+                                isCursorMode = true
+                            },
+                            onSkip = {
+                                routeName = AppRoute.MAIN.name
+                                isCursorMode = true
+                            },
+                        )
+                    }
+
                     else -> {
                         MilestoneTwoScreen(
                             cameraState = cameraState,
                             frame = frame,
                             cursorNormalized = cursorNormalized,
                             isCursorVisible = isCursorVisible,
+                            holdProgress = mainGestureSnapshot.holdProgress,
+                            needsRearmMove = mainGestureSnapshot.needsRearmMove,
+                            rippleCounter = mainRippleCounter,
+                            ripplePoint = mainRipplePoint,
+                            tappedTargetIds = mainTappedIds,
                             errorMessage = errorMessage,
                             isUserStopped = isUserStopped,
                             preferences = preferences,
@@ -228,7 +328,11 @@ class MainActivity : ComponentActivity() {
                             onToggleRunning = { isUserStopped = !isUserStopped },
                             onOpenCalibration = {
                                 isUserStopped = false
-                                isCalibrating = true
+                                routeName = AppRoute.CALIBRATE.name
+                            },
+                            onOpenPractice = {
+                                isUserStopped = false
+                                routeName = AppRoute.PRACTICE.name
                             },
                             onToggleCursorMode = { isCursorMode = !isCursorMode },
                             onCycleBackdrop = {
@@ -240,6 +344,7 @@ class MainActivity : ComponentActivity() {
                                 backdropName = next.name
                             },
                             onUpdateTuning = { settingsRepository.updateTuning(it) },
+                            onUpdateHoldDurationMs = { settingsRepository.setHoldDurationMs(it) },
                             onResetCalibration = { settingsRepository.resetCalibration() },
                             onToggleFace = { settingsRepository.setShowFaceOverlay(it) },
                             onToggleLandmarks = { settingsRepository.setShowLandmarks(it) },

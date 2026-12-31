@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -107,6 +108,11 @@ fun MilestoneTwoScreen(
     frame: HandTrackingFrame,
     cursorNormalized: NormalizedPoint?,
     isCursorVisible: Boolean,
+    holdProgress: Float,
+    needsRearmMove: Boolean,
+    rippleCounter: Int,
+    ripplePoint: NormalizedPoint?,
+    tappedTargetIds: Set<String>,
     errorMessage: String?,
     isUserStopped: Boolean,
     preferences: PointTapPreferences,
@@ -115,9 +121,11 @@ fun MilestoneTwoScreen(
     onPreviewViewReady: (PreviewView) -> Unit,
     onToggleRunning: () -> Unit,
     onOpenCalibration: () -> Unit,
+    onOpenPractice: () -> Unit,
     onToggleCursorMode: () -> Unit,
     onCycleBackdrop: () -> Unit,
     onUpdateTuning: (PointerTuning) -> Unit,
+    onUpdateHoldDurationMs: (Long) -> Unit,
     onResetCalibration: () -> Unit,
     onToggleFace: (Boolean) -> Unit,
     onToggleLandmarks: (Boolean) -> Unit,
@@ -189,7 +197,7 @@ fun MilestoneTwoScreen(
             )
         }
 
-        // Smoothed One Euro cursor + 64 dp corner/center test targets (Cursor view).
+        // Smoothed One Euro cursor + 64 dp corner/center hold-to-tap test targets (Cursor view).
         if (isCursorMode && cameraState == TrackingCameraState.ACTIVE && !isUserStopped) {
             PointerCursorOverlay(
                 cursorNormalized = cursorNormalized,
@@ -197,11 +205,17 @@ fun MilestoneTwoScreen(
                 isPointing = frame.isPointing,
                 cursorSizeDp = preferences.tuning.cursorSizeDp,
                 modeChipText = when {
+                    needsRearmMove -> "Move 24 dp"
                     frame.twoHandsDetected -> "Tap · 1st hand"
                     preferences.calibration.isCustomCalibrated -> "Tap"
                     else -> "Default"
                 },
                 showTestTargets = true,
+                holdProgress = holdProgress,
+                needsRearmMove = needsRearmMove,
+                rippleCounter = rippleCounter,
+                ripplePoint = ripplePoint,
+                tappedTargetIds = tappedTargetIds,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -418,7 +432,7 @@ fun MilestoneTwoScreen(
                     Button(
                         onClick = onToggleRunning,
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(0.95f)
                             .heightIn(min = 64.dp)
                             .semantics {
                                 contentDescription = if (isUserStopped) "Start camera tracking" else "Stop camera tracking"
@@ -436,47 +450,64 @@ fun MilestoneTwoScreen(
                             )
                         },
                         border = if (isUserStopped) null else BorderStroke(1.5.dp, PointTapError),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                     ) {
                         M2StatusGlyphIcon(
                             glyph = if (isUserStopped) M2StatusGlyph.SOLID_DOT else M2StatusGlyph.SQUARE,
                             color = if (isUserStopped) PointTapOnAccent else PointTapError,
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(12.dp),
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (isUserStopped) "Start" else "Stop",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1,
+                        )
+                    }
+
+                    // Practice (64 dp) — primary accent CTA once calibrated.
+                    Button(
+                        onClick = onOpenPractice,
+                        modifier = Modifier
+                            .weight(1.1f)
+                            .heightIn(min = 64.dp)
+                            .semantics { contentDescription = "Open interactive practice screen" },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PointTapAccent,
+                            contentColor = PointTapOnAccent,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                    ) {
+                        Text(
+                            text = "Practice",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                             maxLines = 1,
                         )
                     }
 
                     // Calibrate (64 dp).
-                    Button(
+                    OutlinedButton(
                         onClick = onOpenCalibration,
                         enabled = cameraState == TrackingCameraState.ACTIVE || !isUserStopped,
                         modifier = Modifier
-                            .weight(1.2f)
+                            .weight(1.05f)
                             .heightIn(min = 64.dp)
-                            .semantics {
-                                contentDescription = "Open four-dot calibration screen"
-                            },
+                            .semantics { contentDescription = "Open four-dot calibration screen" },
                         shape = RoundedCornerShape(16.dp),
-                        colors = if (!preferences.calibration.isCustomCalibrated) {
-                            ButtonDefaults.buttonColors(
-                                containerColor = PointTapAccent,
-                                contentColor = PointTapOnAccent,
-                            )
-                        } else {
-                            ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                                contentColor = MaterialTheme.colorScheme.onSurface,
-                            )
-                        },
-                        border = if (!preferences.calibration.isCustomCalibrated) null else BorderStroke(1.dp, PointTapAccent.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (!preferences.calibration.isCustomCalibrated) PointTapAccent else semantic.outlineSubtle,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                     ) {
                         Text(
-                            text = if (preferences.calibration.isCustomCalibrated) "Recalibrate" else "Calibrate",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            text = "Calibrate",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             maxLines = 1,
                         )
                     }
@@ -485,7 +516,7 @@ fun MilestoneTwoScreen(
                     OutlinedButton(
                         onClick = onToggleCursorMode,
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(0.95f)
                             .heightIn(min = 64.dp)
                             .semantics {
                                 contentDescription = if (isCursorMode) {
@@ -503,9 +534,10 @@ fun MilestoneTwoScreen(
                             width = 1.dp,
                             color = if (isCursorMode) PointTapAccent else semantic.outlineSubtle,
                         ),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                     ) {
                         Text(
-                            text = if (isCursorMode) "Landmarks" else "Cursor",
+                            text = if (isCursorMode) "Hands" else "Cursor",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             maxLines = 1,
                         )
@@ -535,6 +567,14 @@ fun MilestoneTwoScreen(
                 )
 
                 val tuning = preferences.tuning
+
+                TuningSlider(
+                    title = "Hold time to tap",
+                    valueLabel = "%.1f s".format(preferences.holdDurationMs / 1000f),
+                    value = preferences.holdDurationMs.toFloat(),
+                    range = 400f..1500f,
+                    onChange = { onUpdateHoldDurationMs(((it / 100f).roundToInt() * 100L).coerceIn(400L, 1_500L)) },
+                )
 
                 TuningSlider(
                     title = "Smoothing (One Euro)",

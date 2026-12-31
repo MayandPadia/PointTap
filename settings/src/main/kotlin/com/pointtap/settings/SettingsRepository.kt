@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 data class PointTapPreferences(
     val calibration: CalibrationProfile = CalibrationProfile.DEFAULT,
     val tuning: PointerTuning = PointerTuning(),
+    val holdDurationMs: Long = 800L,
     val isDarkTheme: Boolean = true,
     val showFaceOverlay: Boolean = true,
     val showLandmarks: Boolean = true,
@@ -23,6 +24,7 @@ interface SettingsRepository {
     fun saveCalibration(profile: CalibrationProfile)
     fun resetCalibration()
     fun updateTuning(tuning: PointerTuning)
+    fun setHoldDurationMs(durationMs: Long)
     fun setDarkTheme(enabled: Boolean)
     fun setShowFaceOverlay(enabled: Boolean)
     fun setShowLandmarks(enabled: Boolean)
@@ -89,6 +91,12 @@ class SharedPreferencesSettingsRepository(
         _preferences.value = _preferences.value.copy(tuning = clamped)
     }
 
+    override fun setHoldDurationMs(durationMs: Long) {
+        val clamped = durationMs.coerceIn(400L, 1_500L)
+        prefs.edit().putLong(KEY_HOLD_DURATION_MS, clamped).apply()
+        _preferences.value = _preferences.value.copy(holdDurationMs = clamped)
+    }
+
     override fun setDarkTheme(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_DARK_THEME, enabled).apply()
         _preferences.value = _preferences.value.copy(isDarkTheme = enabled)
@@ -148,6 +156,7 @@ class SharedPreferencesSettingsRepository(
         return PointTapPreferences(
             calibration = calibration,
             tuning = tuning,
+            holdDurationMs = prefs.getLong(KEY_HOLD_DURATION_MS, 800L).coerceIn(400L, 1_500L),
             isDarkTheme = prefs.getBoolean(KEY_DARK_THEME, true),
             showFaceOverlay = prefs.getBoolean(KEY_SHOW_FACE, true),
             showLandmarks = prefs.getBoolean(KEY_SHOW_LANDMARKS, true),
@@ -173,6 +182,7 @@ class SharedPreferencesSettingsRepository(
         const val KEY_SMOOTHING = "pointer_smoothing"
         const val KEY_SENSITIVITY = "pointer_sensitivity"
         const val KEY_CURSOR_SIZE_DP = "pointer_cursor_size_dp"
+        const val KEY_HOLD_DURATION_MS = "pointer_hold_duration_ms"
         const val KEY_DARK_THEME = "ui_dark_theme"
         const val KEY_SHOW_FACE = "ui_show_face"
         const val KEY_SHOW_LANDMARKS = "ui_show_landmarks"
