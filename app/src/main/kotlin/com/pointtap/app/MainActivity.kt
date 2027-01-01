@@ -45,6 +45,8 @@ import com.pointtap.app.ui.MilestoneTwoScreen
 import com.pointtap.app.ui.PermissionsScreen
 import com.pointtap.app.ui.PracticeScreen
 import com.pointtap.app.ui.PreviewBackdrop
+import com.pointtap.app.ui.SettingsScreen
+import com.pointtap.app.ui.WelcomeScreen
 import com.pointtap.app.ui.theme.PointTapTheme
 import com.pointtap.core.model.CalibrationMapper
 import com.pointtap.core.model.NormalizedPoint
@@ -61,11 +63,13 @@ import kotlin.math.hypot
 private const val HAND_LOST_FADE_DELAY_MS = 300L
 
 private enum class AppRoute {
-    HOME,
+    WELCOME,
     PERMISSIONS,
-    PREVIEW,
     CALIBRATE,
     PRACTICE,
+    HOME,
+    SETTINGS,
+    PREVIEW,
 }
 
 class MainActivity : ComponentActivity() {
@@ -96,8 +100,11 @@ class MainActivity : ComponentActivity() {
             var hasRequestedCameraOnce by rememberSaveable { mutableStateOf(false) }
             var isCameraPermanentlyDenied by remember { mutableStateOf(false) }
 
-            var routeName by rememberSaveable { mutableStateOf(AppRoute.HOME.name) }
+            val initialRoute = if (preferences.hasCompletedOnboarding) AppRoute.HOME else AppRoute.WELCOME
+            var routeName by rememberSaveable { mutableStateOf(initialRoute.name) }
+            var onboardingFlowActive by rememberSaveable { mutableStateOf(!preferences.hasCompletedOnboarding) }
             val route = remember(routeName) { AppRoute.valueOf(routeName) }
+
             var isPreviewStopped by rememberSaveable { mutableStateOf(false) }
             var isCursorMode by rememberSaveable { mutableStateOf(true) }
             var backdropName by rememberSaveable { mutableStateOf(PreviewBackdrop.DIM.name) }
@@ -114,6 +121,9 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(preferences.showFaceOverlay) {
                 tracker.setFaceTrackingEnabled(preferences.showFaceOverlay)
+            }
+            LaunchedEffect(preferences.preferredHand) {
+                tracker.setPreferredHand(preferences.preferredHand)
             }
 
             // One Euro smoothing + homography calibration mapping (used inside Preview/Calibrate/Practice).
@@ -189,7 +199,9 @@ class MainActivity : ComponentActivity() {
                             if (ev is GestureEvent.Tap) {
                                 mainRipplePoint = ev.point
                                 mainRippleCounter++
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (preferences.vibrationEnabled) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                }
                                 val hit = CURSOR_TEST_TARGETS.firstOrNull { (_, pt) ->
                                     hypot(
                                         (ev.point.x - pt.x) * screenWidthDp,
@@ -259,8 +271,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Local CameraX tracker runs only inside Preview/Calibrate/Practice and stops on Home/Permissions
-            // so PointTapForegroundService can exclusively own the camera during system-wide tracking.
+            // Local CameraX tracker runs only inside Preview/Calibrate/Practice and stops on Home/Permissions/Settings
+            // so PointTapForegroundService exclusively owns the camera during system-wide tracking.
             LaunchedEffect(needsInAppCamera, hasCameraPermission, isPreviewStopped, isLifecycleStarted, previewView, serviceStatus.isRunning) {
                 val targetView = previewView
                 if (needsInAppCamera &&
@@ -288,6 +300,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            fun finishOnboardingToHome() {
+                onboardingFlowActive = false
+                settingsRepository.setOnboardingCompleted(true)
+                routeName = AppRoute.HOME.name
+            }
+
             fun openAppInfo() {
                 val intent = Intent(
                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -296,34 +314,27 @@ class MainActivity : ComponentActivity() {
                 context.startActivity(intent)
             }
 
-            BackHandler(enabled = route != AppRoute.HOME) {
-                routeName = AppRoute.HOME.name
+            BackHandler(enabled = route != AppRoute.HOME && route != AppRoute.WELCOME) {
+                routeName = if (onboardingFlowActive) {
+                    when (route) {
+                        AppRoute.PERMISSIONS -> AppRoute.WELCOME.name
+                        AppRoute.CALIBRATE -> AppRoute.PERMISSIONS.name
+                        AppRoute.PRACTICE -> AppRoute.CALIBRATE.name
+                        else -> AppRoute.HOME.name
+                    }
+                } else {
+                    AppRoute.HOME.name
+                }
             }
 
             PointTapTheme(darkTheme = preferences.isDarkTheme) {
                 when (route) {
-                    AppRoute.HOME -> {
-                        HomeScreen(
-                            serviceStatus = serviceStatus,
-                            hasCamera = hasCameraPermission,
-                            hasNotifications = hasNotificationPermission,
-                            hasAccessibility = isAccessibilityConnected,
-                            isCalibrated = preferences.calibration.isCustomCalibrated,
-                            isDarkTheme = preferences.isDarkTheme,
-                            onToggleTracking = {
-                                if (serviceStatus.isRunning) {
-                                    PointTapForegroundService.stop(context)
-                                } else {
-                                    tracker.stop()
-                                    TrackingServiceStatus.clearStopReason()
-                                    PointTapForegroundService.start(context)
-                                }
+                    AppRoute.WELCOME -> {
+                        WelcomeScreen(
+                            onSetUp = {
+                                onboardingFlowActive = true
+                                routeName = AppRoute.PERMISSIONS.name
                             },
-                            onOpenPermissions = { routeName = AppRoute.PERMISSIONS.name },
-                            onOpenCalibrate = { openCameraRoute(AppRoute.CALIBRATE) },
-                            onOpenPractice = { openCameraRoute(AppRoute.PRACTICE) },
-                            onOpenPreview = { openCameraRoute(AppRoute.PREVIEW) },
-                            onToggleTheme = { settingsRepository.setDarkTheme(!preferences.isDarkTheme) },
                         )
                     }
 
@@ -345,7 +356,18 @@ class MainActivity : ComponentActivity() {
                                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                             },
                             onOpenAppInfo = { openAppInfo() },
-                            onContinue = { routeName = AppRoute.HOME.name },
+                            onContinue = {
+                                if (onboardingFlowActive) {
+                                    if (hasCameraPermission) {
+                                        isPreviewStopped = false
+                                        routeName = AppRoute.CALIBRATE.name
+                                    } else {
+                                        finishOnboardingToHome()
+                                    }
+                                } else {
+                                    routeName = AppRoute.HOME.name
+                                }
+                            },
                         )
                     }
 
@@ -359,9 +381,19 @@ class MainActivity : ComponentActivity() {
                             onComplete = { profile ->
                                 settingsRepository.saveCalibration(profile)
                                 cursorFilter.reset()
-                                routeName = AppRoute.HOME.name
+                                routeName = if (onboardingFlowActive) {
+                                    AppRoute.PRACTICE.name
+                                } else {
+                                    AppRoute.HOME.name
+                                }
                             },
-                            onCancel = { routeName = AppRoute.HOME.name },
+                            onCancel = {
+                                routeName = if (onboardingFlowActive) {
+                                    AppRoute.PRACTICE.name
+                                } else {
+                                    AppRoute.HOME.name
+                                }
+                            },
                         )
                     }
 
@@ -373,8 +405,68 @@ class MainActivity : ComponentActivity() {
                             onPreviewViewReady = { view ->
                                 if (previewView !== view) previewView = view
                             },
-                            onFinish = { routeName = AppRoute.HOME.name },
-                            onSkip = { routeName = AppRoute.HOME.name },
+                            onFinish = {
+                                if (onboardingFlowActive) {
+                                    finishOnboardingToHome()
+                                } else {
+                                    routeName = AppRoute.HOME.name
+                                }
+                            },
+                            onSkip = {
+                                if (onboardingFlowActive) {
+                                    finishOnboardingToHome()
+                                } else {
+                                    routeName = AppRoute.HOME.name
+                                }
+                            },
+                        )
+                    }
+
+                    AppRoute.HOME -> {
+                        HomeScreen(
+                            serviceStatus = serviceStatus,
+                            hasCamera = hasCameraPermission,
+                            hasNotifications = hasNotificationPermission,
+                            hasAccessibility = isAccessibilityConnected,
+                            isCalibrated = preferences.calibration.isCustomCalibrated,
+                            isDarkTheme = preferences.isDarkTheme,
+                            onToggleTracking = {
+                                if (serviceStatus.isRunning) {
+                                    PointTapForegroundService.stop(context)
+                                } else {
+                                    tracker.stop()
+                                    TrackingServiceStatus.clearStopReason()
+                                    PointTapForegroundService.start(context)
+                                }
+                            },
+                            onOpenPermissions = { routeName = AppRoute.PERMISSIONS.name },
+                            onOpenCalibrate = { openCameraRoute(AppRoute.CALIBRATE) },
+                            onOpenPractice = { openCameraRoute(AppRoute.PRACTICE) },
+                            onOpenSettings = { routeName = AppRoute.SETTINGS.name },
+                            onOpenPreview = { openCameraRoute(AppRoute.PREVIEW) },
+                            onToggleTheme = { settingsRepository.setDarkTheme(!preferences.isDarkTheme) },
+                        )
+                    }
+
+                    AppRoute.SETTINGS -> {
+                        SettingsScreen(
+                            preferences = preferences,
+                            onUpdateHoldDurationMs = { settingsRepository.setHoldDurationMs(it) },
+                            onUpdateTuning = { settingsRepository.updateTuning(it) },
+                            onSetPreferredHand = { settingsRepository.setPreferredHand(it) },
+                            onSetDockSide = { settingsRepository.setDockSide(it) },
+                            onSetSoundEnabled = { settingsRepository.setSoundEnabled(it) },
+                            onSetVibrationEnabled = { settingsRepository.setVibrationEnabled(it) },
+                            onSetDarkTheme = { settingsRepository.setDarkTheme(it) },
+                            onSetShowFaceOverlay = { settingsRepository.setShowFaceOverlay(it) },
+                            onSetShowLandmarks = { settingsRepository.setShowLandmarks(it) },
+                            onSetShowStats = { settingsRepository.setShowStats(it) },
+                            onResetCalibration = { settingsRepository.resetCalibration() },
+                            onReplayOnboarding = {
+                                onboardingFlowActive = true
+                                routeName = AppRoute.WELCOME.name
+                            },
+                            onBack = { routeName = AppRoute.HOME.name },
                         )
                     }
 

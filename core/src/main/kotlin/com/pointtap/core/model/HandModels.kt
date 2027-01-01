@@ -144,6 +144,11 @@ enum class DockAction {
     PAUSE,
 }
 
+enum class DockSide {
+    LEFT,
+    RIGHT,
+}
+
 enum class TrackingCameraState {
     STOPPED,
     STARTING,

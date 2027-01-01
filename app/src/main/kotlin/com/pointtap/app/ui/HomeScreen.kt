@@ -66,6 +66,7 @@ fun HomeScreen(
     onOpenPermissions: () -> Unit,
     onOpenCalibrate: () -> Unit,
     onOpenPractice: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenPreview: () -> Unit,
     onToggleTheme: () -> Unit,
     modifier: Modifier = Modifier,
@@ -82,9 +83,14 @@ fun HomeScreen(
             "Close the other camera app to resume automatically.",
             PointTapWarning,
         )
+        isTracking && serviceStatus.isUserPaused -> Triple(
+            "Paused",
+            "Hold your pointing pose on the grey edge badge for 1.5 s to resume.",
+            PointTapWarning,
+        )
         isTracking -> Triple(
             "Tracking",
-            "Hold your index finger still in any app to tap. Use the notification Stop button anytime.",
+            "Hold on the edge Dock tab for Long press, Scroll, Drag, Back, Home, Recents, or Pause.",
             PointTapAccent,
         )
         serviceStatus.stopReason == ServiceStopReason.SCREEN_LOCKED -> Triple(
@@ -109,7 +115,7 @@ fun HomeScreen(
         )
         else -> Triple(
             "Ready",
-            "Tap Start to show the cursor and tap in any app.",
+            "Tap Start everywhere to show the cursor and dock in any app.",
             PointTapAccent,
         )
     }
@@ -197,8 +203,9 @@ fun HomeScreen(
                         if (isTracking) {
                             val fpsStr = if (serviceStatus.fps > 0f) "${serviceStatus.fps.roundToInt()} fps" else "-- fps"
                             val msStr = if (serviceStatus.handLatencyMs > 0L) "${serviceStatus.handLatencyMs} ms" else "-- ms"
+                            val modeName = serviceStatus.activeMode.name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
                             Text(
-                                text = "${serviceStatus.handsCount} hand(s) · $fpsStr · $msStr · ${serviceStatus.tapsDispatched} tap(s)",
+                                text = "$modeName · ${serviceStatus.handsCount} hand(s) · $fpsStr · $msStr · ${serviceStatus.actionsDispatched} action(s)",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = PointTapAccent,
                             )
@@ -210,12 +217,6 @@ fun HomeScreen(
 
                 // Navigation cards (each >= 64 dp tall).
                 HomeNavRow(
-                    title = "Permissions",
-                    subtitle = if (permCount == 3) "3/3 enabled" else "$permCount/3 enabled — Camera, Notifications, Accessibility",
-                    accentHighlight = !readyToStart,
-                    onClick = onOpenPermissions,
-                )
-                HomeNavRow(
                     title = "Calibrate",
                     subtitle = if (isCalibrated) "Custom reach box saved · tap to recalibrate" else "Map a small comfortable hand area to the full screen",
                     accentHighlight = false,
@@ -225,11 +226,23 @@ fun HomeScreen(
                     title = "Practice",
                     subtitle = "Tap 5 targets, scroll a list and drag a card",
                     accentHighlight = false,
-                    onClick = onOpenPreviewThen(onOpenPractice),
+                    onClick = onOpenPractice,
                 )
                 HomeNavRow(
-                    title = "Preview & Tune",
-                    subtitle = "Dual hands + face mesh, smoothing, sensitivity, hold time",
+                    title = "Settings",
+                    subtitle = "Hold time, cursor size, hand, dock side, sound & vibration",
+                    accentHighlight = false,
+                    onClick = onOpenSettings,
+                )
+                HomeNavRow(
+                    title = "Permissions",
+                    subtitle = if (permCount == 3) "3/3 enabled" else "$permCount/3 enabled — Camera, Notifications, Accessibility",
+                    accentHighlight = !readyToStart,
+                    onClick = onOpenPermissions,
+                )
+                HomeNavRow(
+                    title = "Camera Preview",
+                    subtitle = "Inspect both hands and face mesh live",
                     accentHighlight = false,
                     onClick = onOpenPreview,
                 )

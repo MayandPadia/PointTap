@@ -3,6 +3,8 @@ package com.pointtap.settings
 import android.content.Context
 import android.content.SharedPreferences
 import com.pointtap.core.model.CalibrationProfile
+import com.pointtap.core.model.DockSide
+import com.pointtap.core.model.Handedness
 import com.pointtap.core.model.NormalizedPoint
 import com.pointtap.core.model.PointerTuning
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,6 +15,11 @@ data class PointTapPreferences(
     val calibration: CalibrationProfile = CalibrationProfile.DEFAULT,
     val tuning: PointerTuning = PointerTuning(),
     val holdDurationMs: Long = 800L,
+    val preferredHand: Handedness = Handedness.RIGHT,
+    val dockSide: DockSide = DockSide.RIGHT,
+    val soundEnabled: Boolean = false,
+    val vibrationEnabled: Boolean = true,
+    val hasCompletedOnboarding: Boolean = false,
     val isDarkTheme: Boolean = true,
     val showFaceOverlay: Boolean = true,
     val showLandmarks: Boolean = true,
@@ -25,6 +32,11 @@ interface SettingsRepository {
     fun resetCalibration()
     fun updateTuning(tuning: PointerTuning)
     fun setHoldDurationMs(durationMs: Long)
+    fun setPreferredHand(hand: Handedness)
+    fun setDockSide(side: DockSide)
+    fun setSoundEnabled(enabled: Boolean)
+    fun setVibrationEnabled(enabled: Boolean)
+    fun setOnboardingCompleted(completed: Boolean)
     fun setDarkTheme(enabled: Boolean)
     fun setShowFaceOverlay(enabled: Boolean)
     fun setShowLandmarks(enabled: Boolean)
@@ -32,8 +44,8 @@ interface SettingsRepository {
 }
 
 /**
- * Local SharedPreferences-backed store for calibration and cursor tuning.
- * All data stays strictly on the device.
+ * Local SharedPreferences-backed store for calibration, onboarding, and all user preferences.
+ * Strictly on-device; zero network calls.
  */
 class SharedPreferencesSettingsRepository(
     context: Context,
@@ -97,6 +109,32 @@ class SharedPreferencesSettingsRepository(
         _preferences.value = _preferences.value.copy(holdDurationMs = clamped)
     }
 
+    override fun setPreferredHand(hand: Handedness) {
+        val normalized = if (hand == Handedness.LEFT) Handedness.LEFT else Handedness.RIGHT
+        prefs.edit().putString(KEY_PREFERRED_HAND, normalized.name).apply()
+        _preferences.value = _preferences.value.copy(preferredHand = normalized)
+    }
+
+    override fun setDockSide(side: DockSide) {
+        prefs.edit().putString(KEY_DOCK_SIDE, side.name).apply()
+        _preferences.value = _preferences.value.copy(dockSide = side)
+    }
+
+    override fun setSoundEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SOUND, enabled).apply()
+        _preferences.value = _preferences.value.copy(soundEnabled = enabled)
+    }
+
+    override fun setVibrationEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VIBRATION, enabled).apply()
+        _preferences.value = _preferences.value.copy(vibrationEnabled = enabled)
+    }
+
+    override fun setOnboardingCompleted(completed: Boolean) {
+        prefs.edit().putBoolean(KEY_ONBOARDING_DONE, completed).apply()
+        _preferences.value = _preferences.value.copy(hasCompletedOnboarding = completed)
+    }
+
     override fun setDarkTheme(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_DARK_THEME, enabled).apply()
         _preferences.value = _preferences.value.copy(isDarkTheme = enabled)
@@ -153,10 +191,24 @@ class SharedPreferencesSettingsRepository(
             cursorSizeDp = prefs.getFloat(KEY_CURSOR_SIZE_DP, 32f).coerceIn(24f, 48f),
         )
 
+        val handName = prefs.getString(KEY_PREFERRED_HAND, Handedness.RIGHT.name)
+        val preferredHand = runCatching { Handedness.valueOf(handName ?: Handedness.RIGHT.name) }
+            .getOrDefault(Handedness.RIGHT)
+            .let { if (it == Handedness.LEFT) Handedness.LEFT else Handedness.RIGHT }
+
+        val dockSideName = prefs.getString(KEY_DOCK_SIDE, DockSide.RIGHT.name)
+        val dockSide = runCatching { DockSide.valueOf(dockSideName ?: DockSide.RIGHT.name) }
+            .getOrDefault(DockSide.RIGHT)
+
         return PointTapPreferences(
             calibration = calibration,
             tuning = tuning,
             holdDurationMs = prefs.getLong(KEY_HOLD_DURATION_MS, 800L).coerceIn(400L, 1_500L),
+            preferredHand = preferredHand,
+            dockSide = dockSide,
+            soundEnabled = prefs.getBoolean(KEY_SOUND, false),
+            vibrationEnabled = prefs.getBoolean(KEY_VIBRATION, true),
+            hasCompletedOnboarding = prefs.getBoolean(KEY_ONBOARDING_DONE, false),
             isDarkTheme = prefs.getBoolean(KEY_DARK_THEME, true),
             showFaceOverlay = prefs.getBoolean(KEY_SHOW_FACE, true),
             showLandmarks = prefs.getBoolean(KEY_SHOW_LANDMARKS, true),
@@ -183,6 +235,11 @@ class SharedPreferencesSettingsRepository(
         const val KEY_SENSITIVITY = "pointer_sensitivity"
         const val KEY_CURSOR_SIZE_DP = "pointer_cursor_size_dp"
         const val KEY_HOLD_DURATION_MS = "pointer_hold_duration_ms"
+        const val KEY_PREFERRED_HAND = "pointer_preferred_hand"
+        const val KEY_DOCK_SIDE = "overlay_dock_side"
+        const val KEY_SOUND = "feedback_sound"
+        const val KEY_VIBRATION = "feedback_vibration"
+        const val KEY_ONBOARDING_DONE = "app_onboarding_done"
         const val KEY_DARK_THEME = "ui_dark_theme"
         const val KEY_SHOW_FACE = "ui_show_face"
         const val KEY_SHOW_LANDMARKS = "ui_show_landmarks"

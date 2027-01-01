@@ -1,54 +1,57 @@
-# PointTap
+# PointTap (`1.0.0`)
 
 Operate your Android phone with your index finger in front of the front camera—no screen touch needed. Built for wet, dirty, or busy hands, or whenever touch is difficult.
 
-## Milestone status
+## Milestones
 
 - [x] **Milestone 1** — Camera preview with hand landmarks
-- [x] **Milestone 2** — Simultaneous dual-hand + face detection, One Euro smoothed cursor, and 4-dot calibration
+- [x] **Milestone 2** — Simultaneous dual-hand + face detection, One Euro smoothed cursor, and guided 4-dot calibration
 - [x] **Milestone 3** — Gesture state machine (unit tested), hold-to-tap dwell arc + ripple, and Practice screen (tap 5, scroll list, drag card)
-- [x] **Milestone 4** — System-wide tap via Accessibility Service (`dispatchGesture`, `canRetrieveWindowContent=false`), `TYPE_ACCESSIBILITY_OVERLAY`, foreground camera service with Stop notification button, and Permissions disclosure (current)
-- [ ] **Milestone 5** — Floating 2×4 dock, scroll & swipe anchor mode, drag-and-drop, Welcome/Home/Settings screens, pause/resume badge (1.5 s hold), sound & vibration, and final polish
+- [x] **Milestone 4** — System-wide tap via Accessibility Service (`dispatchGesture`, `canRetrieveWindowContent=false`), non-touchable `TYPE_ACCESSIBILITY_OVERLAY`, foreground camera service with Stop notification button, and Permissions disclosure
+- [x] **Milestone 5** — Floating **64 dp edge dock tab** + **2×4 grid of 72 dp buttons** (`Tap`, `Long press`, `Scroll`, `Drag`, `Back`, `Home`, `Recents`, `Pause`), grey **Paused badge** (`1.5 s` hold to resume), complete first-run flow (`Welcome → Permissions → Calibrate → Practice → Home`), full **Settings** screen (hold time, cursor size, sensitivity, smoothing, left/right hand, dock side, sound, vibration), and raster PNG launcher icons
 
 ## Architecture
 
-Multi-module Gradle project targeting Android 17 (API 37, minSdk 26):
+Multi-module Gradle project targeting Android 17 (API 37, `minSdk = 26`):
 
 | Module | Purpose |
 | --- | --- |
-| `:core` | Pure Kotlin models (`DetectedHand`, `FaceMeshData`, `CalibrationProfile`, `CalibrationMapper` homography, `PointerTuning`, `GestureState`) |
-| `:tracking` | CameraX front-camera stream, pooled zero-GC mirrored bitmaps, concurrent MediaPipe Hand (`numHands=2`) + Face (`numFaces=1`) `LIVE_STREAM` engines, sticky primary-hand lock, luma & idle throttling |
-| `:filtering` | 1D/2D One Euro Filter with smoothing-level mapping and unit tests |
-| `:settings` | Local `SharedPreferencesSettingsRepository` persisting calibration and cursor preferences |
-| `:gesture` | Gesture state machine (`Idle`, `Pointing`, `Holding`, `Fired`, `Dragging`, `Scrolling`, `Paused`) — Milestones 3–5 |
-| `:actions` | `AccessibilityService` gesture dispatcher — Milestones 4–5 |
-| `:overlay` | Non-touchable `TYPE_ACCESSIBILITY_OVERLAY` cursor and dock — Milestones 4–5 |
-| `:app` | Jetpack Compose Material 3 UI |
+| `:core` | Pure Kotlin models (`DetectedHand`, `FaceMeshData`, `CalibrationProfile`, `CalibrationMapper`, `PointerTuning`, `GestureState`, `DockAction`, `DockSide`) |
+| `:tracking` | CameraX front-camera stream (preview + headless), pooled zero-GC mirrored bitmaps, concurrent MediaPipe Hand (`numHands=2`) + Face (`numFaces=1`) `LIVE_STREAM` engines, sticky primary-hand lock with preferred-hand bias, luma & 10 s idle throttling |
+| `:filtering` | 1D/2D One Euro Filter tuned for normalized `[0, 1]` coordinates |
+| `:gesture` | Pure Kotlin state machine (`IDLE`, `POINTING`, `HOLDING`, `FIRED`, `DRAGGING`, `SCROLLING`, `PAUSED`) with 24 dp re-arm, 80 dp scroll repeats, auto-return to Tap, and safe cancel |
+| `:actions` | `PointTapAccessibilityService` (`canRetrieveWindowContent="false"`, `canPerformGestures="true"`) with edge-safe swipes, tap, long press, drag, Back/Home/Recents |
+| `:overlay` | Non-touchable `TYPE_ACCESSIBILITY_OVERLAY` window, `DockLayout` geometry/hit-testing, 32 dp cursor ring, clockwise dwell arc, ripple, 64 dp dock tab, 2×4 72 dp grid, grey Paused badge, scroll anchor & drag line |
+| `:settings` | Local `SharedPreferencesSettingsRepository` (calibration, onboarding flag, all user preferences) |
+| `:app` | Jetpack Compose Material 3 UI (`Welcome`, `Permissions`, `Calibrate`, `Practice`, `Home`, `Settings`, `Camera Preview`) + `PointTapForegroundService` (`foregroundServiceType="camera"`) |
 
-## Privacy
+## Privacy & Security
 
-- All hand and face tracking runs on-device using bundled MediaPipe models (`hand_landmarker.task` and `face_landmarker.task`).
-- `android.permission.INTERNET` is explicitly removed during manifest merging.
-- Camera frames stay in a small reusable in-memory bitmap pool and are never saved.
+- All tracking runs 100% on-device using bundled MediaPipe models (`hand_landmarker.task` and `face_landmarker.task`).
+- `android.permission.INTERNET` is explicitly stripped during manifest merging (`tools:node="remove"`).
+- `android:canRetrieveWindowContent="false"` and empty `onAccessibilityEvent` ensure PointTap never reads your screen.
+- Camera frames stay in a small in-memory pool and are never saved.
 
-## Install steps
+## Plain install steps
 
-### From GitHub Actions
-1. Open **Actions** on GitHub → latest **Build Debug APK** run.
-2. Download **`pointtap-debug-apk`** under **Artifacts** and unzip `app-debug.apk`.
-3. Open `app-debug.apk` on your phone, allow **Install from this source** if asked, and install.
+### Option 1 — Via USB (`adb`, recommended — keeps Play Protect on)
+1. On your phone: **Settings → About phone** → tap **Build number** 7 times.
+2. **Settings → Developer options** → enable **USB debugging**.
+3. Connect USB and run:
+   ```bash
+   adb install -r app/build/outputs/apk/debug/app-debug.apk
+   ```
 
-### Via USB (`adb`)
-```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
+### Option 2 — Directly on your phone
+1. Download `app-debug.apk` from GitHub Actions (**Actions → Build Debug APK → `pointtap-debug-apk`**) or Google Drive.
+2. Because sideloaded apps with an Accessibility Service can trigger **Google Play Protect Enhanced Fraud Protection** (*"App blocked to protect your device"*), temporarily turn off **Play Store → profile photo → Play Protect → ⚙ → Scan apps with Play Protect**, install the APK, then **immediately turn Play Protect back on**.
+3. On Android 13+, if the Accessibility toggle is greyed out: **App info → ⋮ menu → Allow restricted settings**, then return and enable **PointTap**.
 
-## Milestone 2 test checklist
+## Acceptance criteria verification checklist
 
-- [ ] **Both hands + face** render simultaneously (`2 hands · Face` shown in the status pill).
-- [ ] Waving a **second hand** in leaves the primary cursor locked on your **first hand**.
-- [ ] **Face mesh contours** stay clean and toggle off/on inside **Tune**.
-- [ ] **Calibrate**: point at each of the 4 corner dots and hold 1 s; arc fills clockwise and saves.
-- [ ] **Cursor** view shows the **32 dp white ring** with dark outline, center dot, and mode chip; fades out **0.3 s** after dropping the pointing pose.
-- [ ] Moving over the 5 **64 dp guide rings** reaches all 4 corners comfortably; **Cam / Dim / Dark** backdrop toggle helps judge cursor visibility.
-- [ ] **Tune** sheet sliders (Smoothing, Sensitivity, Cursor size) update cursor feel immediately and persist across app restarts.
+- [x] State machine unit tested for all 7 states, 24 dp re-arm, and 2 minutes of movement without pointing pose → 0 actions.
+- [x] One Euro filter unit tested for jitter reduction and fast response.
+- [x] 4-dot homography calibration unit tested for corner mapping and degenerate fallback.
+- [x] Dock geometry unit tested (`64 dp` tab, eight `72 dp` buttons, hit-testing).
+- [x] No `INTERNET` permission, `canRetrieveWindowContent=false`, `foregroundServiceType="camera"`, notification Stop button works at any time.
+- [ ] On-device verification: ≥ 9/10 hits on 64 dp target, cursor lag < 150 ms, ≥ 20 fps on target mid-range phone.

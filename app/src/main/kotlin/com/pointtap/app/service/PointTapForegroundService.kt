@@ -30,13 +30,19 @@ import com.pointtap.actions.AccessibilityServiceBridge
 import com.pointtap.app.MainActivity
 import com.pointtap.app.R
 import com.pointtap.core.model.CalibrationMapper
+import com.pointtap.core.model.CalibrationProfile
 import com.pointtap.core.model.DelegateType
+import com.pointtap.core.model.DockAction
 import com.pointtap.core.model.GestureState
+import com.pointtap.core.model.NormalizedPoint
+import com.pointtap.core.model.PointerMode
 import com.pointtap.core.model.TrackingCameraState
 import com.pointtap.filtering.OneEuroFilter2D
 import com.pointtap.gesture.GestureConfig
 import com.pointtap.gesture.GestureEvent
 import com.pointtap.gesture.GestureStateMachine
+import com.pointtap.gesture.SwipeDirection
+import com.pointtap.overlay.DockLayout
 import com.pointtap.overlay.OverlayCursorState
 import com.pointtap.overlay.SystemOverlayController
 import com.pointtap.settings.SharedPreferencesSettingsRepository
@@ -64,8 +70,10 @@ enum class ServiceStopReason {
 data class ServiceRuntimeStatus(
     val isRunning: Boolean = false,
     val isPausedForCameraInUse: Boolean = false,
+    val isUserPaused: Boolean = false,
     val cameraState: TrackingCameraState = TrackingCameraState.STOPPED,
     val gestureState: GestureState = GestureState.IDLE,
+    val activeMode: PointerMode = PointerMode.TAP,
     val handsCount: Int = 0,
     val hasFace: Boolean = false,
     val fps: Float = 0f,
@@ -73,7 +81,7 @@ data class ServiceRuntimeStatus(
     val delegate: DelegateType = DelegateType.UNINITIALIZED,
     val stopReason: ServiceStopReason = ServiceStopReason.NONE,
     val statusMessage: String = "Ready",
-    val tapsDispatched: Int = 0,
+    val actionsDispatched: Int = 0,
 )
 
 object TrackingServiceStatus {
@@ -90,17 +98,11 @@ object TrackingServiceStatus {
 }
 
 /**
- * Foreground service (`foregroundServiceType="camera"`) running headless hand tracking
- * while the user operates other apps and the home screen.
- *
- * Handles:
- * - Persistent notification with a working Stop action button
- * - Non-touchable `TYPE_ACCESSIBILITY_OVERLAY` cursor + ripple updates
- * - System-wide `dispatchGesture` taps via [PointTapAccessibilityService]
- * - Camera-in-use pause & auto-resume via [CameraManager.AvailabilityCallback]
- * - Screen-off/lock clean shutdown (user restarts from app)
- * - Accessibility-disabled clean shutdown with alert notification
- * - Display rotation updates so coordinates stay aligned
+ * Foreground service (`foregroundServiceType="camera"`) powering full system-wide PointTap:
+ * - Cursor overlay + edge Dock tab (64 dp) expanding to 2x4 grid of 72 dp buttons
+ * - Tap, Long press, Scroll & repeat Swipe (edge-safe), Drag, Back, Home, Recents, Pause/Resume
+ * - Persistent notification with Stop button at all times
+ * - Safe handling of camera-in-use, screen lock, Accessibility disconnect, and rotation
  */
 class PointTapForegroundService : Service(), LifecycleOwner {
 
@@ -110,28 +112,40 @@ class PointTapForegroundService : Service(), LifecycleOwner {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var tracker: CameraHandTracker
     private lateinit var settingsRepository: SharedPreferencesSettingsRepository
+    private lateinit var feedbackHelper: ActionFeedbackHelper
     private lateinit var notificationManager: NotificationManager
     private lateinit var cameraManager: CameraManager
     private lateinit var displayManager: DisplayManager
 
     private val cursorFilter = OneEuroFilter2D()
     private val gestureMachine = GestureStateMachine()
-    private var calibrationMapper = CalibrationMapper(com.pointtap.core.model.CalibrationProfile.DEFAULT)
+    private var calibrationMapper = CalibrationMapper(CalibrationProfile.DEFAULT)
 
     private var frontCameraId: String? = null
     private var pausedForCameraInUse = false
     private var rippleCounter = 0
-    private var lastRipplePoint: com.pointtap.core.model.NormalizedPoint? = null
-    private var latestFilteredCursor: com.pointtap.core.model.NormalizedPoint? = null
+    private var lastRipplePoint: NormalizedPoint? = null
+    private var latestFilteredCursor: NormalizedPoint? = null
     private var latestIsPointing = false
-    private var tapsDispatched = 0
+    private var lastPointingAtMs = 0L
+    private var actionsDispatched = 0
     private var isStopping = false
     private var loopJob: Job? = null
+
+    // Dock interaction state (handled over non-touchable overlay).
+    private var dockExpanded = false
+    private var dockHoverKey: String? = null
+    private var dockHoverStartMs = 0L
+    private var dockAutoCloseSinceMs = 0L
+    private var dockActionCooldownUntilMs = 0L
+
+    // Drag start coordinate for continuous path dispatch.
+    private var activeDragOrigin: NormalizedPoint? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                Log.i(TAG, "Screen turned off; stopping camera foreground service cleanly")
+                Log.i(TAG, "Screen locked; stopping camera foreground service")
                 stopWithReason(
                     reason = ServiceStopReason.SCREEN_LOCKED,
                     alertTitle = "PointTap stopped",
@@ -144,9 +158,8 @@ class PointTapForegroundService : Service(), LifecycleOwner {
     private val cameraAvailabilityCallback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraAvailable(cameraId: String) {
             if (cameraId == frontCameraId && pausedForCameraInUse && !isStopping) {
-                Log.i(TAG, "Front camera free again; resuming headless tracking")
                 pausedForCameraInUse = false
-                updateNotification("PointTap is tracking", "Hold your index finger still to tap. Tap Stop anytime.")
+                updateNotification("PointTap is tracking", "Normal touch still works. Tap Stop anytime.")
                 TrackingServiceStatus.update {
                     it.copy(
                         isPausedForCameraInUse = false,
@@ -166,6 +179,8 @@ class PointTapForegroundService : Service(), LifecycleOwner {
             if (displayId == Display.DEFAULT_DISPLAY) {
                 updateDisplayRotation()
                 SystemOverlayController.refreshBounds()
+                dockExpanded = false
+                resetDockHover()
             }
         }
     }
@@ -180,6 +195,7 @@ class PointTapForegroundService : Service(), LifecycleOwner {
         createNotificationChannels()
 
         settingsRepository = SharedPreferencesSettingsRepository(applicationContext)
+        feedbackHelper = ActionFeedbackHelper(applicationContext)
         tracker = CameraHandTracker(applicationContext)
         frontCameraId = findFrontCameraId()
 
@@ -211,7 +227,7 @@ class PointTapForegroundService : Service(), LifecycleOwner {
             stopWithReason(
                 reason = ServiceStopReason.ACCESSIBILITY_TURNED_OFF,
                 alertTitle = "PointTap needs Accessibility",
-                alertText = "Enable PointTap in Accessibility settings to tap in other apps.",
+                alertText = "Enable PointTap in Accessibility settings to control other apps.",
             )
             return START_NOT_STICKY
         }
@@ -224,9 +240,14 @@ class PointTapForegroundService : Service(), LifecycleOwner {
         )
 
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        tapsDispatched = 0
+        actionsDispatched = 0
         pausedForCameraInUse = false
+        dockExpanded = false
+        resetDockHover()
+        activeDragOrigin = null
         isStopping = false
+        gestureMachine.reset()
+
         TrackingServiceStatus.update {
             ServiceRuntimeStatus(
                 isRunning = true,
@@ -235,11 +256,8 @@ class PointTapForegroundService : Service(), LifecycleOwner {
             )
         }
 
-        // Attach overlay if AccessibilityService is already alive.
         AccessibilityServiceBridge.currentService()?.let { SystemOverlayController.attach(it) }
-
-        // Keep tracker running headless & observe preferences/state.
-        tracker.setFaceTrackingEnabled(false) // Headless mode skips face mesh to maximize FPS and battery life.
+        tracker.setFaceTrackingEnabled(false)
         tracker.startHeadless(this)
         updateDisplayRotation()
         startObserversAndLoop()
@@ -255,6 +273,7 @@ class PointTapForegroundService : Service(), LifecycleOwner {
                     calibrationMapper = CalibrationMapper(prefs.calibration)
                     cursorFilter.applySmoothingLevel(prefs.tuning.smoothing)
                     gestureMachine.updateConfig(GestureConfig(holdDurationMs = prefs.holdDurationMs))
+                    tracker.setPreferredHand(prefs.preferredHand)
                 }
             }
 
@@ -276,15 +295,20 @@ class PointTapForegroundService : Service(), LifecycleOwner {
                         }
                     } else if (camState == TrackingCameraState.ACTIVE && !isStopping) {
                         pausedForCameraInUse = false
+                        val isPaused = gestureMachine.state == GestureState.PAUSED
                         updateNotification(
-                            "PointTap is tracking",
-                            "Normal touch still works. Tap Stop anytime.",
+                            if (isPaused) "PointTap paused" else "PointTap is tracking",
+                            if (isPaused) {
+                                "Hold pointing pose on the grey badge for 1.5 s to resume."
+                            } else {
+                                "Normal touch still works. Tap Stop anytime."
+                            },
                         )
                         TrackingServiceStatus.update {
                             it.copy(
                                 cameraState = camState,
                                 isPausedForCameraInUse = false,
-                                statusMessage = "Tracking across apps",
+                                statusMessage = if (isPaused) "Paused" else "Tracking across apps",
                             )
                         }
                     } else if (camState == TrackingCameraState.ERROR && !isStopping) {
@@ -309,10 +333,8 @@ class PointTapForegroundService : Service(), LifecycleOwner {
                             sensitivity = prefs.tuning.sensitivity,
                         )
                         latestFilteredCursor = cursorFilter.filter(mapped, now)
-                    } else if (!frame.hasHand) {
-                        // Reset only after state machine fades out.
+                        lastPointingAtMs = now
                     }
-
                     TrackingServiceStatus.update {
                         it.copy(
                             handsCount = frame.hands.size,
@@ -325,71 +347,312 @@ class PointTapForegroundService : Service(), LifecycleOwner {
                 }
             }
 
-            // 40 Hz gesture + overlay + dispatch loop.
+            // 40 Hz gesture, dock, overlay, and dispatch loop.
             while (!isStopping) {
                 if (!pausedForCameraInUse) {
-                    val prefs = settingsRepository.preferences.value
-                    val (displayW, displayH) = SystemOverlayController.getDisplayBoundsPx(this@PointTapForegroundService)
-                    val density = resources.displayMetrics.density.coerceAtLeast(0.5f)
-                    val widthDp = displayW / density
-                    val heightDp = displayH / density
-
-                    val snap = gestureMachine.step(
-                        timestampMs = SystemClock.uptimeMillis(),
-                        isPointing = latestIsPointing,
-                        cursor = latestFilteredCursor,
-                        viewportWidthDp = widthDp,
-                        viewportHeightDp = heightDp,
-                    )
-
-                    if (!snap.isCursorVisible) {
-                        cursorFilter.reset()
-                    }
-
-                    for (ev in snap.events) {
-                        if (ev is GestureEvent.Tap) {
-                            val a11y = AccessibilityServiceBridge.currentService()
-                            if (a11y != null) {
-                                val tx = ev.point.x * displayW
-                                val ty = ev.point.y * displayH
-                                val sent = a11y.dispatchTap(tx, ty, displayW.toFloat(), displayH.toFloat())
-                                if (sent) {
-                                    tapsDispatched++
-                                    rippleCounter++
-                                    lastRipplePoint = ev.point
-                                }
-                            }
-                        }
-                    }
-
-                    val chip = when {
-                        snap.needsRearmMove -> "Move 24 dp"
-                        snap.state == GestureState.HOLDING -> "Tap…"
-                        else -> "Tap"
-                    }
-                    SystemOverlayController.updateCursor(
-                        OverlayCursorState(
-                            visible = snap.isCursorVisible,
-                            cursor = snap.cursor,
-                            isPointing = latestIsPointing,
-                            cursorSizeDp = prefs.tuning.cursorSizeDp,
-                            holdProgress = snap.holdProgress,
-                            needsRearmMove = snap.needsRearmMove,
-                            modeChipText = chip,
-                            rippleSequence = rippleCounter,
-                            ripplePoint = lastRipplePoint,
-                        ),
-                    )
-                    TrackingServiceStatus.update {
-                        it.copy(
-                            gestureState = snap.state,
-                            tapsDispatched = tapsDispatched,
-                        )
-                    }
+                    tickOverlayAndGestures()
                 }
                 delay(25L)
             }
         }
+    }
+
+    private fun tickOverlayAndGestures() {
+        val now = SystemClock.uptimeMillis()
+        val prefs = settingsRepository.preferences.value
+        val (displayW, displayH) = SystemOverlayController.getDisplayBoundsPx(this)
+        val density = resources.displayMetrics.density.coerceAtLeast(0.5f)
+        val widthDp = displayW / density
+        val heightDp = displayH / density
+        val cursor = latestFilteredCursor
+        val curXDp = cursor?.let { it.x * widthDp } ?: -1f
+        val curYDp = cursor?.let { it.y * heightDp } ?: -1f
+        val isPointing = latestIsPointing
+
+        // 1. Paused state: ONLY grey badge is shown; holding pointing pose on it for 1.5 s resumes.
+        if (gestureMachine.state == GestureState.PAUSED) {
+            val badgeRect = DockLayout.pausedBadgeRect(widthDp, heightDp, prefs.dockSide)
+            val onBadge = isPointing && cursor != null && badgeRect.contains(curXDp, curYDp)
+            val snap = gestureMachine.step(
+                timestampMs = now,
+                isPointing = isPointing,
+                cursor = cursor,
+                viewportWidthDp = widthDp,
+                viewportHeightDp = heightDp,
+                onPausedBadge = onBadge,
+            )
+            if (snap.events.any { it is GestureEvent.Resumed }) {
+                feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = true)
+                updateNotification("PointTap is tracking", "Normal touch still works. Tap Stop anytime.")
+            }
+            SystemOverlayController.updateCursor(
+                OverlayCursorState(
+                    visible = false,
+                    cursor = null,
+                    isPointing = isPointing,
+                    cursorSizeDp = prefs.tuning.cursorSizeDp,
+                    isPaused = gestureMachine.state == GestureState.PAUSED,
+                    pauseResumeProgress = if (gestureMachine.state == GestureState.PAUSED) snap.holdProgress else 0f,
+                    dockSide = prefs.dockSide,
+                ),
+            )
+            TrackingServiceStatus.update {
+                it.copy(
+                    isUserPaused = gestureMachine.state == GestureState.PAUSED,
+                    gestureState = gestureMachine.state,
+                    activeMode = gestureMachine.mode,
+                    statusMessage = if (gestureMachine.state == GestureState.PAUSED) "Paused" else "Tracking across apps",
+                )
+            }
+            return
+        }
+
+        // 2. Check Dock Tab / Expanded 2x4 Grid interaction (do not steal input mid-drag or mid-scroll).
+        val canInteractDock = gestureMachine.state != GestureState.DRAGGING &&
+            gestureMachine.state != GestureState.SCROLLING &&
+            now >= dockActionCooldownUntilMs
+
+        var hoveredTab = false
+        var hoveredAction: DockAction? = null
+        var dockHoldProgress = 0f
+
+        if (canInteractDock && isPointing && cursor != null) {
+            if (dockExpanded) {
+                val panel = DockLayout.panelRect(widthDp, heightDp, prefs.dockSide)
+                val btnAction = DockLayout.hitTestButton(curXDp, curYDp, widthDp, heightDp, prefs.dockSide)
+                if (btnAction != null) {
+                    dockAutoCloseSinceMs = 0L
+                    hoveredAction = btnAction
+                    val key = "BTN:${btnAction.name}"
+                    if (dockHoverKey != key) {
+                        dockHoverKey = key
+                        dockHoverStartMs = now
+                    }
+                    val elapsed = (now - dockHoverStartMs).coerceAtLeast(0L)
+                    dockHoldProgress = (elapsed.toFloat() / prefs.holdDurationMs.toFloat()).coerceIn(0f, 1f)
+                    if (elapsed >= prefs.holdDurationMs) {
+                        executeDockAction(btnAction, prefs.soundEnabled, prefs.vibrationEnabled)
+                        dockExpanded = false
+                        resetDockHover()
+                        dockActionCooldownUntilMs = now + 450L
+                    }
+                } else if (!panel.contains(curXDp, curYDp)) {
+                    resetDockHover()
+                    if (dockAutoCloseSinceMs == 0L) dockAutoCloseSinceMs = now
+                    if (now - dockAutoCloseSinceMs >= 2_400L) {
+                        dockExpanded = false
+                        dockAutoCloseSinceMs = 0L
+                    }
+                } else {
+                    resetDockHover()
+                    dockAutoCloseSinceMs = 0L
+                }
+            } else {
+                val tab = DockLayout.tabRect(widthDp, heightDp, prefs.dockSide)
+                if (tab.contains(curXDp, curYDp)) {
+                    hoveredTab = true
+                    if (dockHoverKey != "TAB") {
+                        dockHoverKey = "TAB"
+                        dockHoverStartMs = now
+                    }
+                    val elapsed = (now - dockHoverStartMs).coerceAtLeast(0L)
+                    dockHoldProgress = (elapsed.toFloat() / prefs.holdDurationMs.toFloat()).coerceIn(0f, 1f)
+                    if (elapsed >= prefs.holdDurationMs) {
+                        dockExpanded = true
+                        resetDockHover()
+                        dockAutoCloseSinceMs = 0L
+                        dockActionCooldownUntilMs = now + 300L
+                        feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = false)
+                    }
+                } else {
+                    resetDockHover()
+                }
+            }
+        } else {
+            resetDockHover()
+            if (dockExpanded && (!isPointing || cursor == null)) {
+                if (lastPointingAtMs > 0L && now - lastPointingAtMs > 4_000L) {
+                    dockExpanded = false
+                }
+            }
+        }
+
+        val pointerOverDock = hoveredTab || hoveredAction != null ||
+            (dockExpanded && isPointing && cursor != null &&
+                DockLayout.panelRect(widthDp, heightDp, prefs.dockSide).contains(curXDp, curYDp))
+
+        // 3. Advance gesture state machine only when not interacting with the dock.
+        val snap = gestureMachine.step(
+            timestampMs = now,
+            isPointing = isPointing && !pointerOverDock,
+            cursor = cursor,
+            viewportWidthDp = widthDp,
+            viewportHeightDp = heightDp,
+        )
+
+        if (!isPointing && (now - lastPointingAtMs >= 300L)) {
+            cursorFilter.reset()
+        }
+
+        val a11y = AccessibilityServiceBridge.currentService()
+        val edgeMarginPx = 64f * density
+
+        for (ev in snap.events) {
+            when (ev) {
+                is GestureEvent.Tap -> {
+                    val sent = a11y?.dispatchTap(ev.point.x * displayW, ev.point.y * displayH, displayW.toFloat(), displayH.toFloat()) == true
+                    if (sent) {
+                        actionsDispatched++
+                        rippleCounter++
+                        lastRipplePoint = ev.point
+                        feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = false)
+                    }
+                }
+                is GestureEvent.LongPress -> {
+                    val sent = a11y?.dispatchLongPress(ev.point.x * displayW, ev.point.y * displayH, displayW.toFloat(), displayH.toFloat()) == true
+                    if (sent) {
+                        actionsDispatched++
+                        rippleCounter++
+                        lastRipplePoint = ev.point
+                        feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = true)
+                    }
+                }
+                is GestureEvent.ScrollAnchorSet -> {
+                    rippleCounter++
+                    lastRipplePoint = ev.anchor
+                    feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = true)
+                }
+                is GestureEvent.Swipe -> {
+                    val (dxSign, dySign) = when (ev.direction) {
+                        SwipeDirection.UP -> 0 to -1
+                        SwipeDirection.DOWN -> 0 to 1
+                        SwipeDirection.LEFT -> -1 to 0
+                        SwipeDirection.RIGHT -> 1 to 0
+                    }
+                    val sent = a11y?.dispatchSwipe(dxSign, dySign, displayW.toFloat(), displayH.toFloat(), edgeMarginPx) == true
+                    if (sent) {
+                        actionsDispatched++
+                        feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = false)
+                    }
+                }
+                GestureEvent.ScrollExit -> {
+                    feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = false)
+                }
+                is GestureEvent.DragStart -> {
+                    activeDragOrigin = ev.point
+                    rippleCounter++
+                    lastRipplePoint = ev.point
+                    feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = true)
+                }
+                is GestureEvent.DragMove -> Unit
+                is GestureEvent.DragEnd -> {
+                    val origin = activeDragOrigin
+                    activeDragOrigin = null
+                    if (origin != null) {
+                        val sent = a11y?.dispatchDragSegment(
+                            fromX = origin.x * displayW,
+                            fromY = origin.y * displayH,
+                            toX = ev.point.x * displayW,
+                            toY = ev.point.y * displayH,
+                            screenWidthPx = displayW.toFloat(),
+                            screenHeightPx = displayH.toFloat(),
+                        ) == true
+                        if (sent) {
+                            actionsDispatched++
+                            rippleCounter++
+                            lastRipplePoint = ev.point
+                            feedbackHelper.trigger(prefs.soundEnabled, prefs.vibrationEnabled, strong = true)
+                        }
+                    }
+                }
+                GestureEvent.DragCancel -> {
+                    activeDragOrigin = null
+                }
+                GestureEvent.Resumed -> Unit
+            }
+        }
+
+        val showCursor = (isPointing && cursor != null) || snap.isCursorVisible
+        val chipText = when {
+            hoveredTab -> "Open dock"
+            hoveredAction != null -> hoveredAction.name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
+            snap.state == GestureState.DRAGGING -> "Drag · hold to drop"
+            snap.state == GestureState.SCROLLING -> "Scroll"
+            snap.needsRearmMove -> "Move 24 dp"
+            gestureMachine.mode == PointerMode.LONG_PRESS -> "Long press"
+            gestureMachine.mode == PointerMode.SCROLL -> "Scroll"
+            gestureMachine.mode == PointerMode.DRAG -> "Drag"
+            else -> "Tap"
+        }
+
+        SystemOverlayController.updateCursor(
+            OverlayCursorState(
+                visible = showCursor,
+                cursor = if (pointerOverDock) cursor else (snap.cursor ?: cursor),
+                isPointing = isPointing,
+                cursorSizeDp = prefs.tuning.cursorSizeDp,
+                holdProgress = if (pointerOverDock) 0f else snap.holdProgress,
+                needsRearmMove = !pointerOverDock && snap.needsRearmMove,
+                modeChipText = chipText,
+                activeMode = gestureMachine.mode,
+                rippleSequence = rippleCounter,
+                ripplePoint = lastRipplePoint,
+                scrollAnchor = snap.scrollAnchor,
+                dragOrigin = activeDragOrigin,
+                isPaused = false,
+                dockSide = prefs.dockSide,
+                dockExpanded = dockExpanded,
+                hoveredDockTab = hoveredTab,
+                hoveredDockAction = hoveredAction,
+                dockHoldProgress = dockHoldProgress,
+            ),
+        )
+
+        TrackingServiceStatus.update {
+            it.copy(
+                isUserPaused = false,
+                gestureState = snap.state,
+                activeMode = gestureMachine.mode,
+                actionsDispatched = actionsDispatched,
+            )
+        }
+    }
+
+    private fun executeDockAction(
+        action: DockAction,
+        soundEnabled: Boolean,
+        vibrationEnabled: Boolean,
+    ) {
+        val a11y = AccessibilityServiceBridge.currentService()
+        activeDragOrigin = null
+        when (action) {
+            DockAction.TAP -> gestureMachine.setMode(PointerMode.TAP)
+            DockAction.LONG_PRESS -> gestureMachine.setMode(PointerMode.LONG_PRESS)
+            DockAction.SCROLL -> gestureMachine.setMode(PointerMode.SCROLL)
+            DockAction.DRAG -> gestureMachine.setMode(PointerMode.DRAG)
+            DockAction.BACK -> {
+                if (a11y?.performBackAction() == true) actionsDispatched++
+            }
+            DockAction.HOME -> {
+                if (a11y?.performHomeAction() == true) actionsDispatched++
+            }
+            DockAction.RECENTS -> {
+                if (a11y?.performRecentsAction() == true) actionsDispatched++
+            }
+            DockAction.PAUSE -> {
+                gestureMachine.pause()
+                updateNotification(
+                    "PointTap paused",
+                    "Hold pointing pose on the grey badge for 1.5 s to resume.",
+                )
+            }
+        }
+        feedbackHelper.trigger(soundEnabled, vibrationEnabled, strong = true)
+    }
+
+    private fun resetDockHover() {
+        dockHoverKey = null
+        dockHoverStartMs = 0L
     }
 
     private fun updateDisplayRotation() {
@@ -406,6 +669,9 @@ class PointTapForegroundService : Service(), LifecycleOwner {
         if (isStopping) return
         isStopping = true
         loopJob?.cancel()
+        dockExpanded = false
+        activeDragOrigin = null
+        resetDockHover()
         SystemOverlayController.hideCursor()
         SystemOverlayController.detach()
         tracker.stop()
@@ -414,11 +680,11 @@ class PointTapForegroundService : Service(), LifecycleOwner {
             ServiceRuntimeStatus(
                 isRunning = false,
                 stopReason = reason,
-                tapsDispatched = tapsDispatched,
+                actionsDispatched = actionsDispatched,
                 statusMessage = when (reason) {
                     ServiceStopReason.USER_STOPPED -> "Ready"
                     ServiceStopReason.SCREEN_LOCKED -> "Stopped when screen locked. Tap Start everywhere to restart."
-                    ServiceStopReason.ACCESSIBILITY_TURNED_OFF -> "Accessibility turned off. Enable it to tap in other apps."
+                    ServiceStopReason.ACCESSIBILITY_TURNED_OFF -> "Accessibility turned off. Enable it to control other apps."
                     ServiceStopReason.CAMERA_ERROR -> "Camera error — check permissions and retry."
                     ServiceStopReason.NONE -> "Ready"
                 },

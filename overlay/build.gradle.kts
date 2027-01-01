@@ -20,4 +20,5 @@ dependencies {
     api(project(":core"))
     api(project(":actions"))
     implementation(libs.androidx.core.ktx)
+    testImplementation(libs.junit)
 }

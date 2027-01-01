@@ -84,6 +84,13 @@ class CameraHandTracker(
     @Volatile
     private var faceTrackingEnabled = true
 
+    @Volatile
+    private var preferredHand = com.pointtap.core.model.Handedness.RIGHT
+
+    fun setPreferredHand(hand: com.pointtap.core.model.Handedness) {
+        preferredHand = hand
+    }
+
     // Reusable in-memory buffers to avoid per-frame GC allocations.
     private var rawBitmap: Bitmap? = null
     private var rowBuffer: ByteArray? = null
@@ -540,9 +547,14 @@ class CameraHandTracker(
         }
         val prevWrist = lastPrimaryWrist
         if (hands.size == 1 || prevWrist == null) {
-            val wrist = hands[0].landmarks.getOrNull(HandLandmarkIndex.WRIST)?.toNormalizedPoint()
+            val preferredIdx = if (hands.size >= 2) {
+                hands.indexOfFirst { it.handedness == preferredHand }.takeIf { it >= 0 } ?: 0
+            } else {
+                0
+            }
+            val wrist = hands[preferredIdx].landmarks.getOrNull(HandLandmarkIndex.WRIST)?.toNormalizedPoint()
             lastPrimaryWrist = wrist
-            return 0
+            return preferredIdx
         }
 
         var bestIdx = 0
